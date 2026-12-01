@@ -4,38 +4,36 @@ import { requireApiRole } from "@/lib/require-api-role";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const NSE_HOME = "https://www.nseindia.com";
-const NSE_API = "https://www.nseindia.com/api";
+const WARMUP_URL =
+  "https://www.nseindia.com/market-data/new-stock-exchange-listings-recent";
 
 const HEADERS = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   Accept: "application/json, text/plain, */*",
   "Accept-Language": "en-US,en;q=0.9",
-  Referer: NSE_HOME + "/",
+  "Cache-Control": "no-cache",
 };
 
 const ENDPOINTS = [
   {
     name: "current_ipo",
-    path: "/ipo-current-issue",
+    path: "/api/ipo-current-issue",
   },
   {
     name: "upcoming_ipo",
-    path: "/all-upcoming-issues?category=ipo",
+    path: "/api/all-upcoming-issues?category=ipo",
   },
   {
     name: "past_issues",
-    path: "/public-past-issues",
+    path: "/api/public-past-issues",
   },
 ];
 
 function jsonResponse(body: unknown, status = 200) {
   return NextResponse.json(body, {
     status,
-    headers: {
-      "Cache-Control": "no-store",
-    },
+    headers: { "Cache-Control": "no-store" },
   });
 }
 
@@ -44,7 +42,7 @@ export async function GET(request: NextRequest) {
 
   if (origin && origin !== request.nextUrl.origin) {
     return jsonResponse(
-      { success: false, error: "Invalid request origin." },
+      { success: false, error: "Invalid origin" },
       403
     );
   }
@@ -56,7 +54,9 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const home = await fetch(NSE_HOME, {
+    // Warm up using the Recent Listing page,
+    // not the NSE homepage.
+    const warmup = await fetch(WARMUP_URL, {
       method: "GET",
       headers: {
         ...HEADERS,
@@ -64,19 +64,17 @@ export async function GET(request: NextRequest) {
       },
       cache: "no-store",
       redirect: "follow",
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(25000),
     });
 
-    if (!home.ok) {
-      throw new Error(
-        `NSE homepage HTTP ${home.status}`
-      );
-    }
+    const finalUrl = warmup.url;
+    const apiOrigin = new URL(finalUrl).origin;
 
-    const cookies = home.headers.getSetCookie();
+    const cookies = warmup.headers.getSetCookie();
 
     const cookieHeader = cookies
       .map((cookie) => cookie.split(";")[0])
+      .filter(Boolean)
       .join("; ");
 
     const results = [];
@@ -84,16 +82,22 @@ export async function GET(request: NextRequest) {
     for (const endpoint of ENDPOINTS) {
       try {
         const apiResponse = await fetch(
-          NSE_API + endpoint.path,
+          apiOrigin + endpoint.path,
           {
             method: "GET",
             headers: {
               ...HEADERS,
+              Accept: "application/json, text/plain, */*",
+              Referer: finalUrl,
               Cookie: cookieHeader,
+              "X-Requested-With": "XMLHttpRequest",
+              "Sec-Fetch-Dest": "empty",
+              "Sec-Fetch-Mode": "cors",
+              "Sec-Fetch-Site": "same-origin",
             },
             cache: "no-store",
             redirect: "follow",
-            signal: AbortSignal.timeout(20000),
+            signal: AbortSignal.timeout(25000),
           }
         );
 
@@ -112,20 +116,19 @@ export async function GET(request: NextRequest) {
 
         results.push({
           endpoint: endpoint.name,
-          path: endpoint.path,
+          url: apiOrigin + endpoint.path,
           httpStatus: apiResponse.status,
           contentType,
           responseLength: raw.length,
           jsonReceived: parsed !== null,
           preview:
             parsed !== null
-              ? JSON.stringify(parsed).slice(0, 2500)
+              ? JSON.stringify(parsed).slice(0, 3000)
               : raw.slice(0, 500),
         });
       } catch (error) {
         results.push({
           endpoint: endpoint.name,
-          path: endpoint.path,
           error:
             error instanceof Error
               ? error.message
@@ -137,8 +140,8 @@ export async function GET(request: NextRequest) {
     return jsonResponse({
       success: true,
       mode: "READ_ONLY_NSE_API_TEST",
-      homepageStatus: home.status,
-      homepageFinalUrl: home.url,
+      warmupStatus: warmup.status,
+      warmupFinalUrl: finalUrl,
       cookiesReceived: cookies.length,
       endpointsTested: results.length,
       results,
@@ -155,7 +158,7 @@ export async function GET(request: NextRequest) {
         error:
           error instanceof Error
             ? error.message
-            : "NSE test failed",
+            : "Unknown error",
         databaseWrites: 0,
       },
       502

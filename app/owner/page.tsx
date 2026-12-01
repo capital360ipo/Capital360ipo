@@ -14,6 +14,7 @@ import IpoSecurityMasterDiscoverButton from "./ipo-security-master-discover-butt
 import IpoListingHistoryImport from "./ipo-listing-history-import";
 import IpoListingHistoryReview from "./ipo-listing-history-review";
 import IpoMatchingButton from "./ipo-matching-button";
+import NseDataAnalysisDryRunButton from "./nse-data-analysis-dry-run-button";
 
 export const dynamic = "force-dynamic";
 
@@ -66,6 +67,8 @@ export default async function OwnerDashboard() {
           <IpoSecurityMasterDiscoverButton />
           <IpoListingHistoryImport />
           <IpoListingHistoryReview />
+
+          <NseDataAnalysisDryRunButton />
 
           <IpoMatchingButton />
         </section>

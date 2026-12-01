@@ -5,53 +5,49 @@ import { createSupabaseServerClient } from "@/lib/supabase-server";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const NSE_URL =
+const NSE_PAGE_URL =
   "https://www.nseindia.in/market-data/new-stock-exchange-listings-recent";
 
 const NSE_ENDPOINTS = [
   {
-    name: "current_ipo",
-    path: "/api/ipo-current-issue",
+    source: "CURRENT",
+    url: "https://www.nseindia.in/api/ipo-current-issue",
   },
   {
-    name: "upcoming_ipo",
-    path: "/api/all-upcoming-issues?category=ipo",
+    source: "UPCOMING",
+    url: "https://www.nseindia.in/api/all-upcoming-issues?category=ipo",
   },
   {
-    name: "past_issues",
-    path: "/api/public-past-issues",
+    source: "PAST",
+    url: "https://www.nseindia.in/api/public-past-issues",
   },
-];
+] as const;
 
-const HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Accept-Language": "en-US,en;q=0.9",
-  "Cache-Control": "no-cache",
-};
+const PAGE_SIZE = 500;
+const MAX_QUEUE_PAGES = 100;
 
-type Row = Record<string, unknown>;
+type JsonRecord = Record<string, unknown>;
 
 type NseRecord = {
   source: string;
   companyName: string;
   normalizedName: string;
-  symbol: string | null;
-  securityType: string;
-  issueStartDate: string | null;
-  issueEndDate: string | null;
-  listingDate: string | null;
-  issuePrice: string | null;
+  symbol: string;
+  category: string;
+  issueStartDate: string;
+  issueEndDate: string;
+  listingDate: string;
+  issuePrice: string;
 };
 
-function response(body: unknown, status = 200) {
-  return NextResponse.json(body, {
-    status,
-    headers: { "Cache-Control": "no-store" },
-  });
-}
+type QueueRecord = {
+  id: string;
+  company_name: string;
+  ipo_type: string | null;
+  review_status: string | null;
+};
 
-function isRow(value: unknown): value is Row {
+function isRecord(value: unknown): value is JsonRecord {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -59,407 +55,773 @@ function isRow(value: unknown): value is Row {
   );
 }
 
-function value(row: Row, ...keys: string[]): string | null {
+function getValue(
+  row: JsonRecord,
+  keys: string[]
+): unknown {
   for (const key of keys) {
-    const item = row[key];
-
-    if (
-      typeof item === "string" ||
-      typeof item === "number"
-    ) {
-      const result = String(item).trim();
-
-      if (result && result !== "-") {
-        return result;
-      }
+    if (row[key] !== undefined && row[key] !== null) {
+      return row[key];
     }
   }
-
   return null;
 }
 
-function normalizeName(name: string): string {
-  return name
+function getText(
+  row: JsonRecord,
+  keys: string[]
+): string {
+  const value = getValue(row, keys);
+
+  if (typeof value === "string" || typeof value === "number") {
+    return String(value).trim();
+  }
+
+  return "";
+}
+
+function normalizeName(value: string): string {
+  return value
     .toLowerCase()
     .replace(/&/g, " and ")
-    .replace(/[^a-z0-9]/g, "");
+    .replace(/\b(limited|ltd)\b/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
 }
 
-function normalizeSymbol(symbol: string | null): string | null {
-  if (!symbol) return null;
-
-  return symbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
-}
-
-function parseRecords(
-  source: string,
-  rows: Row[]
-): NseRecord[] {
-  return rows
-    .map((row) => {
-      const companyName = value(
-        row,
-        "companyName",
-        "company"
-      );
-
-      if (!companyName) return null;
-
-      const securityType =
-        value(row, "securityType") ||
-        value(row, "segment") ||
-        value(row, "series") ||
-        "UNKNOWN";
-
-      return {
-        source,
-        companyName,
-        normalizedName: normalizeName(companyName),
-        symbol: normalizeSymbol(value(row, "symbol")),
-        securityType: securityType.toUpperCase(),
-        issueStartDate: value(
-          row,
-          "issueStartDate",
-          "ipoStartDate"
-        ),
-        issueEndDate: value(
-          row,
-          "issueEndDate",
-          "ipoEndDate"
-        ),
-        listingDate: value(row, "listingDate"),
-        issuePrice: value(
-          row,
-          "issuePrice",
-          "priceRange"
-        ),
-      };
-    })
-    .filter((item): item is NseRecord => item !== null);
-}
-
-function categoryOf(type: string): string {
-  const normalized = type.toUpperCase();
+function normalizeType(value: string | null | undefined): string {
+  const text = (value || "").toLowerCase().replace(/[^a-z]/g, "");
 
   if (
-    normalized === "SME" ||
-    normalized === "ST" ||
-    normalized === "SM"
+    text.includes("sme") ||
+    text === "sm" ||
+    text === "st"
   ) {
     return "SME";
   }
 
   if (
-    normalized === "EQUITY" ||
-    normalized === "EQ" ||
-    normalized === "MAINBOARD"
+    text.includes("mainboard") ||
+    text === "equity" ||
+    text === "eq"
   ) {
     return "MAINBOARD";
   }
 
-  if (normalized.includes("DEBT") || normalized === "NCD") {
+  return "UNKNOWN";
+}
+
+function categoryOf(value: string): string {
+  const text = value.toLowerCase().replace(/[^a-z]/g, "");
+
+  if (
+    text.includes("sme") ||
+    text === "sm" ||
+    text === "st"
+  ) {
+    return "SME";
+  }
+
+  if (
+    text.includes("equity") ||
+    text.includes("mainboard") ||
+    text === "eq"
+  ) {
+    return "MAINBOARD";
+  }
+
+  if (text.includes("debt") || text.includes("ncd")) {
     return "DEBT";
   }
 
-  if (normalized.includes("INVIT")) return "INVIT";
-  if (normalized.includes("REIT")) return "REIT";
+  if (text.includes("invit")) {
+    return "INVIT";
+  }
+
+  if (text.includes("reit")) {
+    return "REIT";
+  }
 
   return "UNKNOWN";
 }
 
-function duplicateSummary(records: NseRecord[]) {
-  const names = new Map<string, number>();
-  const symbols = new Map<string, number>();
+function parseDate(value: string): string {
+  if (!value) return "";
 
-  for (const record of records) {
-    names.set(
-      record.normalizedName,
-      (names.get(record.normalizedName) || 0) + 1
-    );
+  const input = value.trim();
 
-    if (record.symbol) {
-      symbols.set(
-        record.symbol,
-        (symbols.get(record.symbol) || 0) + 1
-      );
+  // ISO date: YYYY-MM-DD
+  const isoMatch = input.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+
+  if (isoMatch) {
+    const year = Number(isoMatch[1]);
+    const month = Number(isoMatch[2]);
+    const day = Number(isoMatch[3]);
+
+    const date = new Date(Date.UTC(year, month - 1, day));
+
+    if (
+      date.getUTCFullYear() === year &&
+      date.getUTCMonth() === month - 1 &&
+      date.getUTCDate() === day
+    ) {
+      return date.toISOString().slice(0, 10);
+    }
+
+    return "";
+  }
+
+  // DD-MMM-YYYY or DD/MM/YYYY or DD-MM-YYYY
+  const monthMap: Record<string, number> = {
+    JAN: 1,
+    FEB: 2,
+    MAR: 3,
+    APR: 4,
+    MAY: 5,
+    JUN: 6,
+    JUL: 7,
+    AUG: 8,
+    SEP: 9,
+    OCT: 10,
+    NOV: 11,
+    DEC: 12,
+  };
+
+  const namedMonth = input.match(
+    /^(\d{1,2})[-/\s]([A-Za-z]{3})[-/\s](\d{4})$/
+  );
+
+  if (namedMonth) {
+    const day = Number(namedMonth[1]);
+    const month = monthMap[namedMonth[2].toUpperCase()];
+    const year = Number(namedMonth[3]);
+
+    if (!month) return "";
+
+    const date = new Date(Date.UTC(year, month - 1, day));
+
+    if (
+      date.getUTCFullYear() === year &&
+      date.getUTCMonth() === month - 1 &&
+      date.getUTCDate() === day
+    ) {
+      return date.toISOString().slice(0, 10);
+    }
+
+    return "";
+  }
+
+  const numeric = input.match(
+    /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/
+  );
+
+  if (numeric) {
+    const day = Number(numeric[1]);
+    const month = Number(numeric[2]);
+    const year = Number(numeric[3]);
+
+    const date = new Date(Date.UTC(year, month - 1, day));
+
+    if (
+      date.getUTCFullYear() === year &&
+      date.getUTCMonth() === month - 1 &&
+      date.getUTCDate() === day
+    ) {
+      return date.toISOString().slice(0, 10);
     }
   }
 
-  return {
-    duplicateCompanyNames: [...names.entries()]
-      .filter(([, count]) => count > 1)
-      .map(([name, count]) => ({ name, count }))
-      .slice(0, 30),
+  return "";
+}
 
-    duplicateSymbols: [...symbols.entries()]
-      .filter(([, count]) => count > 1)
-      .map(([symbol, count]) => ({ symbol, count }))
-      .slice(0, 30),
+function extractRows(payload: unknown): JsonRecord[] {
+  if (Array.isArray(payload)) {
+    return payload.filter(isRecord);
+  }
+
+  if (!isRecord(payload)) return [];
+
+  const possibleKeys = [
+    "data",
+    "records",
+    "result",
+    "ipoList",
+    "ipo_list",
+    "issues",
+    "results",
+  ];
+
+  for (const key of possibleKeys) {
+    const value = payload[key];
+
+    if (Array.isArray(value)) {
+      return value.filter(isRecord);
+    }
+
+    if (isRecord(value)) {
+      const nested = extractRows(value);
+      if (nested.length > 0) return nested;
+    }
+  }
+
+  return [];
+}
+
+function convertNseRecord(
+  row: JsonRecord,
+  source: string
+): NseRecord | null {
+  const companyName = getText(row, [
+    "companyName",
+    "company_name",
+    "company",
+    "name",
+    "Company Name",
+    "issuerName",
+  ]);
+
+  if (!companyName) return null;
+
+  const rawType = getText(row, [
+    "securityType",
+    "security_type",
+    "series",
+    "Series",
+    "type",
+    "issueType",
+    "board",
+  ]);
+
+  const category = categoryOf(rawType);
+
+  return {
+    source,
+    companyName,
+    normalizedName: normalizeName(companyName),
+    symbol: getText(row, [
+      "symbol",
+      "Symbol",
+      "scrip",
+      "scripCode",
+      "securitySymbol",
+    ]),
+    category,
+    issueStartDate: parseDate(
+      getText(row, [
+        "issueStartDate",
+        "issue_start_date",
+        "issueOpenDate",
+        "openDate",
+        "startDate",
+        "date",
+      ])
+    ),
+    issueEndDate: parseDate(
+      getText(row, [
+        "issueEndDate",
+        "issue_end_date",
+        "issueCloseDate",
+        "closeDate",
+        "endDate",
+      ])
+    ),
+    listingDate: parseDate(
+      getText(row, [
+        "listingDate",
+        "listing_date",
+        "listDate",
+      ])
+    ),
+    issuePrice: getText(row, [
+      "issuePrice",
+      "issue_price",
+      "price",
+      "issuePriceRange",
+      "priceBand",
+    ]),
   };
 }
 
 async function fetchNseData() {
-  const warmup = await fetch(NSE_URL, {
+  const warmup = await fetch(NSE_PAGE_URL, {
+    method: "GET",
     headers: {
-      ...HEADERS,
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
       Accept: "text/html,application/xhtml+xml",
     },
     cache: "no-store",
-    redirect: "follow",
-    signal: AbortSignal.timeout(25000),
+    signal: AbortSignal.timeout(20000),
   });
 
   if (!warmup.ok) {
-    throw new Error(`NSE warmup HTTP ${warmup.status}`);
+    throw new Error(`NSE warmup failed: HTTP ${warmup.status}`);
   }
 
-  const cookies = warmup.headers.getSetCookie();
-  const cookieHeader = cookies
-    .map((cookie) => cookie.split(";")[0])
+  const cookieHeader = warmup.headers.get("set-cookie") || "";
+  const cookies = cookieHeader
+    .split(/,(?=[^;]+=[^;]+)/)
+    .map((item) => item.split(";")[0].trim())
     .filter(Boolean)
     .join("; ");
 
-  const apiOrigin = new URL(warmup.url).origin;
-  const all: NseRecord[] = [];
-  const endpointStats = [];
+  const headers: Record<string, string> = {
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+    Accept: "application/json, text/plain, */*",
+    Referer: NSE_PAGE_URL,
+    "X-Requested-With": "XMLHttpRequest",
+  };
+
+  if (cookies) {
+    headers.Cookie = cookies;
+  }
+
+  const allRecords: NseRecord[] = [];
+  const endpointSummary: Record<
+    string,
+    { received: number; usable: number; skipped: number }
+  > = {};
 
   for (const endpoint of NSE_ENDPOINTS) {
-    const apiResponse = await fetch(
-      apiOrigin + endpoint.path,
-      {
-        headers: {
-          ...HEADERS,
-          Accept: "application/json, text/plain, */*",
-          Referer: warmup.url,
-          Cookie: cookieHeader,
-          "X-Requested-With": "XMLHttpRequest",
-        },
-        cache: "no-store",
-        redirect: "follow",
-        signal: AbortSignal.timeout(25000),
-      }
-    );
+    const response = await fetch(endpoint.url, {
+      method: "GET",
+      headers,
+      cache: "no-store",
+      signal: AbortSignal.timeout(30000),
+    });
 
-    const raw = await apiResponse.text();
-
-    if (!apiResponse.ok) {
+    if (!response.ok) {
       throw new Error(
-        `${endpoint.name} HTTP ${apiResponse.status}`
+        `NSE ${endpoint.source} API failed: HTTP ${response.status}`
       );
     }
 
-    let parsed: unknown;
+    const payload: unknown = await response.json();
+    const rows = extractRows(payload);
 
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new Error(`${endpoint.name} returned invalid JSON`);
+    let usable = 0;
+
+    for (const row of rows) {
+      const converted = convertNseRecord(row, endpoint.source);
+
+      if (converted) {
+        allRecords.push(converted);
+        usable++;
+      }
     }
 
-    if (!Array.isArray(parsed)) {
-      throw new Error(`${endpoint.name} response is not an array`);
-    }
-
-    const rows = parsed.filter(isRow);
-    const records = parseRecords(endpoint.name, rows);
-
-    all.push(...records);
-
-    endpointStats.push({
-      endpoint: endpoint.name,
-      httpStatus: apiResponse.status,
-      rawRecords: rows.length,
-      usableRecords: records.length,
-    });
+    endpointSummary[endpoint.source] = {
+      received: rows.length,
+      usable,
+      skipped: rows.length - usable,
+    };
   }
 
   return {
-    records: all,
-    endpointStats,
-    cookiesReceived: cookies.length,
-    finalUrl: warmup.url,
+    records: allRecords,
+    endpointSummary,
+  };
+}
+
+async function fetchAllSebIQueue() {
+  const supabase = await createSupabaseServerClient();
+
+  const records: QueueRecord[] = [];
+  let pagesRead = 0;
+  let exactCount: number | null = null;
+  let capped = false;
+
+  for (let page = 0; page < MAX_QUEUE_PAGES; page++) {
+    const from = page * PAGE_SIZE;
+    const to = from + PAGE_SIZE - 1;
+
+    const result = await supabase
+      .from("ipo_import_queue")
+      .select(
+        "id, company_name, ipo_type, review_status",
+        page === 0 ? { count: "exact" } : undefined
+      )
+      .eq("source_name", "SEBI")
+      .order("id", { ascending: true })
+      .range(from, to);
+
+    if (result.error) {
+      throw new Error(
+        `SEBI queue read failed: ${result.error.message}`
+      );
+    }
+
+    if (page === 0 && typeof result.count === "number") {
+      exactCount = result.count;
+    }
+
+    const rows = (result.data || []) as QueueRecord[];
+
+    records.push(...rows);
+    pagesRead++;
+
+    if (rows.length < PAGE_SIZE) {
+      break;
+    }
+
+    if (page === MAX_QUEUE_PAGES - 1) {
+      capped = true;
+    }
+  }
+
+  return {
+    records,
+    pagesRead,
+    exactCount,
+    capped,
+  };
+}
+
+function buildDuplicateAnalysis(records: NseRecord[]) {
+  const companyGroups = new Map<string, NseRecord[]>();
+  const issueGroups = new Map<string, NseRecord[]>();
+  const symbolGroups = new Map<string, NseRecord[]>();
+
+  for (const record of records) {
+    const companyKey = `${record.normalizedName}|${record.category}`;
+
+    const companyList = companyGroups.get(companyKey) || [];
+    companyList.push(record);
+    companyGroups.set(companyKey, companyList);
+
+    const issueKey = [
+      record.normalizedName,
+      record.category,
+      record.issueStartDate,
+      record.issueEndDate,
+    ].join("|");
+
+    const issueList = issueGroups.get(issueKey) || [];
+    issueList.push(record);
+    issueGroups.set(issueKey, issueList);
+
+    if (record.symbol) {
+      const symbolKey = record.symbol.toLowerCase();
+      const symbolList = symbolGroups.get(symbolKey) || [];
+      symbolList.push(record);
+      symbolGroups.set(symbolKey, symbolList);
+    }
+  }
+
+  const repeatedCompanies = [...companyGroups.entries()]
+    .filter(([, items]) => items.length > 1)
+    .map(([key, items]) => ({
+      key,
+      count: items.length,
+      companyName: items[0].companyName,
+      category: items[0].category,
+      sources: [...new Set(items.map((item) => item.source))],
+    }));
+
+  const repeatedIssueKeys = [...issueGroups.entries()]
+    .filter(([, items]) => items.length > 1)
+    .map(([key, items]) => ({
+      key,
+      count: items.length,
+      companyName: items[0].companyName,
+      category: items[0].category,
+      sources: [...new Set(items.map((item) => item.source))],
+      symbols: [...new Set(items.map((item) => item.symbol).filter(Boolean))],
+    }));
+
+  const repeatedSymbols = [...symbolGroups.entries()]
+    .filter(([, items]) => new Set(items.map((item) => item.normalizedName)).size > 1)
+    .map(([symbol, items]) => ({
+      symbol,
+      companies: [...new Set(items.map((item) => item.companyName))],
+      categories: [...new Set(items.map((item) => item.category))],
+    }));
+
+  return {
+    repeatedCompanyNameGroups: repeatedCompanies.length,
+    repeatedCompanyNameSamples: repeatedCompanies.slice(0, 20),
+    repeatedIssueKeyGroups: repeatedIssueKeys.length,
+    repeatedIssueKeySamples: repeatedIssueKeys.slice(0, 20),
+    reusedSymbolGroups: repeatedSymbols.length,
+    reusedSymbolSamples: repeatedSymbols.slice(0, 20),
+  };
+}
+
+function buildSebIMatching(
+  nseRecords: NseRecord[],
+  queueRecords: QueueRecord[]
+) {
+  const queueByName = new Map<string, QueueRecord[]>();
+
+  for (const queue of queueRecords) {
+    const normalized = normalizeName(queue.company_name || "");
+    if (!normalized) continue;
+
+    const list = queueByName.get(normalized) || [];
+    list.push(queue);
+    queueByName.set(normalized, list);
+  }
+
+  let exactNameMatches = 0;
+  let typeConfirmedMatches = 0;
+  let typeMissingMatches = 0;
+  let typeConflictMatches = 0;
+  let ambiguousMatches = 0;
+  let unmatched = 0;
+
+  const matchSamples: JsonRecord[] = [];
+  const unmatchedSamples: JsonRecord[] = [];
+  const conflictSamples: JsonRecord[] = [];
+
+  for (const nse of nseRecords) {
+    const matches = queueByName.get(nse.normalizedName) || [];
+
+    if (matches.length === 0) {
+      unmatched++;
+
+      if (unmatchedSamples.length < 20) {
+        unmatchedSamples.push({
+          companyName: nse.companyName,
+          category: nse.category,
+          source: nse.source,
+        });
+      }
+
+      continue;
+    }
+
+    exactNameMatches++;
+
+    if (matches.length > 1) {
+      ambiguousMatches++;
+    }
+
+    const queueTypes = matches.map((item) =>
+      normalizeType(item.ipo_type)
+    );
+
+    const nseType = nse.category;
+
+    if (nseType !== "MAINBOARD" && nseType !== "SME") {
+      typeMissingMatches++;
+
+      if (matchSamples.length < 20) {
+        matchSamples.push({
+          companyName: nse.companyName,
+          nseType,
+          queueMatches: matches.length,
+          result: "NAME_MATCH_TYPE_NOT_COMPARABLE",
+        });
+      }
+
+      continue;
+    }
+
+    if (queueTypes.includes(nseType)) {
+      typeConfirmedMatches++;
+
+      if (matchSamples.length < 20) {
+        matchSamples.push({
+          companyName: nse.companyName,
+          nseType,
+          queueMatches: matches.length,
+          result: "NAME_AND_TYPE_MATCH",
+        });
+      }
+    } else if (queueTypes.every((type) => type === "UNKNOWN")) {
+      typeMissingMatches++;
+
+      if (matchSamples.length < 20) {
+        matchSamples.push({
+          companyName: nse.companyName,
+          nseType,
+          queueMatches: matches.length,
+          result: "NAME_MATCH_QUEUE_TYPE_MISSING",
+        });
+      }
+    } else {
+      typeConflictMatches++;
+
+      if (conflictSamples.length < 20) {
+        conflictSamples.push({
+          companyName: nse.companyName,
+          nseType,
+          queueTypes,
+          queueMatches: matches.length,
+        });
+      }
+    }
+  }
+
+  return {
+    queueRecordsChecked: queueRecords.length,
+    exactNameMatches,
+    typeConfirmedMatches,
+    typeMissingMatches,
+    typeConflictMatches,
+    ambiguousMatches,
+    unmatched,
+    matchSamples,
+    conflictSamples,
+    unmatchedSamples,
   };
 }
 
 export async function GET(request: NextRequest) {
-  const origin = request.headers.get("origin");
-
-  if (origin && origin !== request.nextUrl.origin) {
-    return response({ success: false, error: "Invalid origin" }, 403);
-  }
-
-  const auth = await requireApiRole(["owner", "admin"]);
-
-  if (!auth.authorized) {
-    return auth.response;
-  }
-
   try {
-    const { records, endpointStats, cookiesReceived, finalUrl } =
-      await fetchNseData();
-
-    const ipoRecords = records.filter((record) => {
-      const category = categoryOf(record.securityType);
-
-      return category === "SME" || category === "MAINBOARD";
-    });
-
-    const excludedRecords = records.filter((record) => {
-      const category = categoryOf(record.securityType);
-
-      return category !== "SME" && category !== "MAINBOARD";
-    });
-
-    const missing = {
-      companyName: records.filter((r) => !r.companyName).length,
-      symbol: records.filter((r) => !r.symbol).length,
-      issueStartDate: records.filter((r) => !r.issueStartDate).length,
-      issueEndDate: records.filter((r) => !r.issueEndDate).length,
-      listingDate: records.filter((r) => !r.listingDate).length,
-    };
-
-    const categoryCounts: Record<string, number> = {};
-
-    for (const record of records) {
-      const category = categoryOf(record.securityType);
-
-      categoryCounts[category] =
-        (categoryCounts[category] || 0) + 1;
-    }
-
-    const historical = records.filter(
-      (r) => r.source === "past_issues"
-    );
-
-    const sortedDates = historical
-      .map((r) => r.issueStartDate)
-      .filter((date): date is string => date !== null)
-      .sort();
-
-    const duplicates = duplicateSummary(records);
-
-    // Read-only SEBI queue comparison.
-    const supabase = await createSupabaseServerClient();
-
-    const { data: queueRows, error: queueError } =
-      await supabase
-        .from("ipo_import_queue")
-        .select("id, company_name, ipo_type, review_status")
-        .eq("source_name", "SEBI")
-        .limit(5000);
-
-    if (queueError) {
-      throw new Error(
-        `SEBI queue read failed: ${queueError.message}`
+    if (request.headers.get("origin") !== request.nextUrl.origin) {
+      return NextResponse.json(
+        { success: false, error: "Invalid request origin." },
+        { status: 403 }
       );
     }
 
-    const queue = (queueRows || []).filter(
-      (row) =>
-        typeof row.company_name === "string" &&
-        row.company_name.trim()
-    );
+    const auth = await requireApiRole(["owner", "admin"]);
 
-    const queueByName = new Map<string, typeof queue>();
-
-    for (const row of queue) {
-      const normalized = normalizeName(row.company_name);
-
-      const existing = queueByName.get(normalized) || [];
-      existing.push(row);
-      queueByName.set(normalized, existing);
+    if (!auth.authorized) {
+      return auth.response;
     }
 
-    let exactMatches = 0;
-    let ambiguousMatches = 0;
-    let unmatched = 0;
+    const nseResult = await fetchNseData();
 
-    const matchSamples: Row[] = [];
+    const allRecords = nseResult.records;
 
-    for (const record of ipoRecords) {
-      const matches =
-        queueByName.get(record.normalizedName) || [];
-
-      if (matches.length === 1) {
-        exactMatches++;
-
-        if (matchSamples.length < 30) {
-          matchSamples.push({
-            companyName: record.companyName,
-            nseCategory: categoryOf(record.securityType),
-            sebiCompanyName: matches[0].company_name,
-            sebiIpoType: matches[0].ipo_type,
-            reviewStatus: matches[0].review_status,
-            matchType: "EXACT_NAME",
-          });
-        }
-      } else if (matches.length > 1) {
-        ambiguousMatches++;
-      } else {
-        unmatched++;
-      }
-    }
-
-    const historicalNames = historical.map(
-      (record) => record.companyName
+    const ipoRecords = allRecords.filter(
+      (record) =>
+        record.category === "MAINBOARD" ||
+        record.category === "SME"
     );
 
-    const uniqueHistoricalNames = new Set(
-      historicalNames.map(normalizeName)
+    const categoryCounts = {
+      MAINBOARD: ipoRecords.filter(
+        (record) => record.category === "MAINBOARD"
+      ).length,
+      SME: ipoRecords.filter(
+        (record) => record.category === "SME"
+      ).length,
+    };
+
+    const historicalRecords = allRecords.filter(
+      (record) => record.source === "PAST"
     );
 
-    return response({
-      success: true,
-      mode: "READ_ONLY_NSE_SEBI_DRY_RUN",
-      nse: {
-        finalUrl,
-        cookiesReceived,
-        endpointStats,
-        totalRecords: records.length,
-        ipoEligibleRecords: ipoRecords.length,
-        excludedNonIpoRecords: excludedRecords.length,
-        categoryCounts,
-        missingFields: missing,
-        historical: {
-          totalRecords: historical.length,
-          uniqueCompanyNames: uniqueHistoricalNames.size,
-          oldestIssueStartDate: sortedDates[0] || null,
-          newestIssueStartDate:
-            sortedDates[sortedDates.length - 1] || null,
+    const datedHistorical = historicalRecords
+      .map((record) => record.issueStartDate)
+      .filter(Boolean)
+      .sort();
+
+    const listingDatesAvailable = historicalRecords.filter(
+      (record) => Boolean(record.listingDate)
+    ).length;
+
+    const listingDatesMissing =
+      historicalRecords.length - listingDatesAvailable;
+
+    const queueResult = await fetchAllSebIQueue();
+
+    const matching = buildSebIMatching(
+      ipoRecords,
+      queueResult.records
+    );
+
+    const duplicates = buildDuplicateAnalysis(allRecords);
+
+    const missingFields = {
+      companyName: nseResult.endpointSummary.CURRENT.skipped +
+        nseResult.endpointSummary.UPCOMING.skipped +
+        nseResult.endpointSummary.PAST.skipped,
+      symbol: allRecords.filter((record) => !record.symbol).length,
+      issueStartDate: allRecords.filter(
+        (record) => !record.issueStartDate
+      ).length,
+      issueEndDate: allRecords.filter(
+        (record) => !record.issueEndDate
+      ).length,
+      listingDate: historicalRecords.filter(
+        (record) => !record.listingDate
+      ).length,
+    };
+
+    return NextResponse.json(
+      {
+        success: true,
+        mode: "READ_ONLY_NSE_SEBI_DRY_RUN",
+        generatedAt: new Date().toISOString(),
+
+        nse: {
+          endpointSummary: nseResult.endpointSummary,
+          totalRecords: allRecords.length,
+          ipoEligibleRecords: ipoRecords.length,
+          excludedNonIpoRecords:
+            allRecords.length - ipoRecords.length,
+          categoryCounts,
+          historical: {
+            total: historicalRecords.length,
+            uniqueCompanyNames: new Set(
+              historicalRecords.map((record) => record.normalizedName)
+            ).size,
+            listingDatesAvailable,
+            listingDatesMissing,
+            oldestIssueStartDate: datedHistorical[0] || null,
+            newestIssueStartDate:
+              datedHistorical[datedHistorical.length - 1] || null,
+          },
+          missingFields,
+          duplicates,
+          preview: ipoRecords.slice(0, 30),
         },
-        duplicates,
-        excludedSamples: excludedRecords.slice(0, 15),
+
+        sebiMatching: {
+          ...matching,
+          queuePagination: {
+            pagesRead: queueResult.pagesRead,
+            exactVisibleCount: queueResult.exactCount,
+            rowsRead: queueResult.records.length,
+            cappedAtPageLimit: queueResult.capped,
+          },
+        },
+
+        safety: {
+          databaseAccess: "READ_ONLY",
+          databaseWrites: false,
+          inserted: 0,
+          updated: 0,
+          deleted: 0,
+          autoLinked: 0,
+          evidenceCreated: 0,
+          approvalsChanged: 0,
+          verificationChanged: 0,
+          ipoLifecycleChanged: 0,
+          publicListingsChanged: 0,
+        },
       },
-      sebiMatching: {
-        queueRowsRead: queue.length,
-        exactNameMatches: exactMatches,
-        ambiguousNameMatches: ambiguousMatches,
-        unmatchedNseRecords: unmatched,
-        matchSamples,
-      },
-      safety: {
-        databaseWrites: 0,
-        inserts: 0,
-        updates: 0,
-        deletes: 0,
-        automaticApproval: false,
-        automaticVerification: false,
-        automaticPublication: false,
-        linkingPerformed: false,
-      },
-    });
+      {
+        headers: {
+          "Cache-Control": "no-store",
+        },
+      }
+    );
   } catch (error) {
-    return response(
+    console.error("NSE dry-run error:", error);
+
+    return NextResponse.json(
       {
         success: false,
         mode: "READ_ONLY_NSE_SEBI_DRY_RUN",
         error:
           error instanceof Error
             ? error.message
-            : "Unknown error",
-        databaseWrites: 0,
+            : "Unknown NSE dry-run error.",
+        safety: {
+          databaseAccess: "READ_ONLY",
+          databaseWrites: false,
+          inserted: 0,
+          updated: 0,
+          deleted: 0,
+        },
       },
-      502
+      { status: 500 }
     );
   }
 }

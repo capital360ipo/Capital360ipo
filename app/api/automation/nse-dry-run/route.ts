@@ -1,4 +1,3 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import { requireApiRole } from "@/lib/require-api-role";
 import { createSupabaseServerClient } from "@/lib/supabase-server";
@@ -177,20 +176,37 @@ function convertNseRecord(row: JsonRecord, source: string): NseRecord | null {
       "symbol", "Symbol", "scrip", "scripCode", "securitySymbol",
     ]),
     category: categoryOf(rawType),
+
     issueStartDate: parseDate(getText(row, [
-      "issueStartDate", "issue_start_date", "issueOpenDate",
-      "openDate", "startDate", "date",
+      "ipoStartDate",
+      "issueStartDate",
+      "issue_start_date",
+      "issueOpenDate",
+      "openDate",
+      "startDate",
+      "date",
     ])),
+
     issueEndDate: parseDate(getText(row, [
-      "issueEndDate", "issue_end_date", "issueCloseDate",
-      "closeDate", "endDate",
+      "ipoEndDate",
+      "issueEndDate",
+      "issue_end_date",
+      "issueCloseDate",
+      "closeDate",
+      "endDate",
     ])),
+
     listingDate: parseDate(getText(row, [
       "listingDate", "listing_date", "listDate",
     ])),
+
     issuePrice: getText(row, [
-      "issuePrice", "issue_price", "price",
-      "issuePriceRange", "priceBand",
+      "issuePrice",
+      "issue_price",
+      "priceRange",
+      "price",
+      "issuePriceRange",
+      "priceBand",
     ]),
   };
 }
@@ -585,8 +601,6 @@ export async function GET(request: NextRequest) {
           missingFields,
           duplicates,
           preview: ipoRecords.slice(0, 30),
-
-          // Temporary read-only diagnostic for historical NSE field discovery.
           rawDiagnostics: {
             PAST: nseResult.pastRawDiagnostics,
           },

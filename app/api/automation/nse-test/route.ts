@@ -1,4 +1,3 @@
-
 import { NextRequest, NextResponse } from "next/server";
 import { requireApiRole } from "@/lib/require-api-role";
 
@@ -31,16 +30,23 @@ const ENDPOINTS = [
   },
 ];
 
-function response(body: unknown, status = 200) {
+function jsonResponse(body: unknown, status = 200) {
   return NextResponse.json(body, {
     status,
-    headers: { "Cache-Control": "no-store" },
+    headers: {
+      "Cache-Control": "no-store",
+    },
   });
 }
 
 export async function GET(request: NextRequest) {
-  if (request.headers.get("origin") !== request.nextUrl.origin) {
-    return response({ success: false, error: "Invalid origin" }, 403);
+  const origin = request.headers.get("origin");
+
+  if (origin && origin !== request.nextUrl.origin) {
+    return jsonResponse(
+      { success: false, error: "Invalid request origin." },
+      403
+    );
   }
 
   const auth = await requireApiRole(["owner", "admin"]);
@@ -51,6 +57,7 @@ export async function GET(request: NextRequest) {
 
   try {
     const home = await fetch(NSE_HOME, {
+      method: "GET",
       headers: {
         ...HEADERS,
         Accept: "text/html,application/xhtml+xml",
@@ -59,6 +66,12 @@ export async function GET(request: NextRequest) {
       redirect: "follow",
       signal: AbortSignal.timeout(20000),
     });
+
+    if (!home.ok) {
+      throw new Error(
+        `NSE homepage HTTP ${home.status}`
+      );
+    }
 
     const cookies = home.headers.getSetCookie();
 
@@ -121,7 +134,7 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    return response({
+    return jsonResponse({
       success: true,
       mode: "READ_ONLY_NSE_API_TEST",
       homepageStatus: home.status,
@@ -135,12 +148,17 @@ export async function GET(request: NextRequest) {
       automaticPublication: false,
     });
   } catch (error) {
-    return response({
-      success: false,
-      error:
-        error instanceof Error
-          ? error.message
-          : "NSE test failed",
-    }, 502);
+    return jsonResponse(
+      {
+        success: false,
+        mode: "READ_ONLY_NSE_API_TEST",
+        error:
+          error instanceof Error
+            ? error.message
+            : "NSE test failed",
+        databaseWrites: 0,
+      },
+      502
+    );
   }
 }

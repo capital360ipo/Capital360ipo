@@ -670,7 +670,13 @@ function buildSebIMatching(
 
 export async function GET(request: NextRequest) {
   try {
-    if (request.headers.get("origin") !== request.nextUrl.origin) {
+  const origin = request.headers.get("origin");
+const fetchSite = request.headers.get("sec-fetch-site");
+
+if (
+  (origin && origin !== request.nextUrl.origin) ||
+  (!origin && fetchSite !== "same-origin")
+) {  
       return NextResponse.json(
         { success: false, error: "Invalid request origin." },
         { status: 403 }

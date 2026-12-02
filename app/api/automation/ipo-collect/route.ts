@@ -18,6 +18,7 @@ const SEBI_HOSTS = new Set(["www.sebi.gov.in", "sebi.gov.in"]);
 const MAX_PDF_SIZE = 15 * 1024 * 1024;
 const MAX_PDF_LINKS = 5;
 const MAX_PAGE_SIZE = 3 * 1024 * 1024;
+const IPO_TYPE_TEXT_LIMIT = 30_000;
 
 type IpoType = "SME" | "Mainboard";
 
@@ -44,13 +45,6 @@ type DocumentResult = {
   status: string;
   signals: string[];
   pdfHash: string | null;
-};
-
-type AutomaticLinkingResult = {
-  success: boolean;
-  candidateLinking: unknown;
-  evidenceLinking: unknown;
-  error: string | null;
 };
 
 function jsonResponse(body: unknown, status = 200) {
@@ -179,11 +173,6 @@ function extractCompanyName(title: string): string {
     .trim();
 }
 
-/**
- * SEBI listing rows may use "Draft Abridged Prospectus"
- * as the anchor title while DRHP/UDRHP appears elsewhere
- * in the same row.
- */
 function isValidFilingRow(rowText: string, title: string): boolean {
   const combined = `${rowText} ${title}`;
 
@@ -255,14 +244,6 @@ function extractPdfLinks(html: string, baseUrl: string): string[] {
   return [...results];
 }
 
-/**
- * Removes common legal suffixes and normalizes issuer words.
- *
- * Example:
- * "South Eastern Coalfields Limited"
- * becomes:
- * ["south", "eastern", "coalfields"]
- */
 function normalizeIssuerTokens(value: string): string[] {
   const ignored = new Set([
     "limited",
@@ -293,17 +274,6 @@ function normalizeIssuerTokens(value: string): string[] {
   ];
 }
 
-/**
- * Strict issuer matching.
- *
- * A PDF is accepted only when:
- * 1. At least two distinctive issuer tokens exist.
- * 2. The complete normalized issuer phrase appears.
- * 3. The words appear in the same order.
- * 4. The phrase appears in the opening 30,000 characters.
- *
- * PDF filename is never treated as issuer proof.
- */
 function isPdfIssuerMatch(
   companyName: string,
   pdfText: string
@@ -328,23 +298,70 @@ function isPdfIssuerMatch(
   return normalizedOpeningText.includes(` ${issuerPhrase} `);
 }
 
+/**
+ * Conservative IPO type classification.
+ *
+ * Rules:
+ * - Only the opening 30,000 characters are considered.
+ * - Issuer matching must already have passed.
+ * - A listing-intent phrase is required.
+ * - The relevant exchange/platform must also be present.
+ * - Generic NSE/BSE/SME mentions are not sufficient.
+ * - Conflicting signals return null.
+ */
 function classifyIpoType(text: string): {
   ipoType: IpoType | null;
   signals: string[];
 } {
-  const normalized = text.replace(/\s+/g, " ").toUpperCase();
+  const normalized = text
+    .slice(0, IPO_TYPE_TEXT_LIMIT)
+    .replace(/\s+/g, " ")
+    .toUpperCase();
+
+  const listingAction =
+    String.raw`(?:PROPOSED\s+TO\s+BE\s+LISTED|PROPOSED\s+LISTING|TO\s+BE\s+LISTED|WILL\s+BE\s+LISTED|ARE\s+TO\s+BE\s+LISTED)`;
+
+  const exchange =
+    String.raw`(?:BSE(?:\s+LIMITED)?|BOMBAY\s+STOCK\s+EXCHANGE(?:\s+LIMITED)?|NSE(?:\s+LIMITED)?|NATIONAL\s+STOCK\s+EXCHANGE(?:\s+OF\s+INDIA)?(?:\s+LIMITED)?)`;
+
+  const smePlatform =
+    String.raw`(?:SME\s+PLATFORM|SME\s+EXCHANGE|SME\s+SEGMENT|BSE\s+SME|NSE\s+EMERGE|EMERGE\s+PLATFORM)`;
+
+  const mainboardPlatform =
+    String.raw`(?:MAIN\s+BOARD|MAINBOARD)`;
 
   const smePatterns = [
-    /\bNSE\s*EMERGE\b/g,
-    /\bBSE\s*SME\b/g,
-    /\bSME\s+(?:PLATFORM|EXCHANGE|SEGMENT)\b/g,
-    /\b(?:PLATFORM|EXCHANGE|SEGMENT)\s+(?:OF|FOR)\s+(?:THE\s+)?SME\b/g,
+    new RegExp(
+      String.raw`\b${listingAction}\b.{0,180}\b${smePlatform}\b.{0,120}\b${exchange}\b`,
+      "g"
+    ),
+    new RegExp(
+      String.raw`\b${listingAction}\b.{0,180}\b${exchange}\b.{0,120}\b${smePlatform}\b`,
+      "g"
+    ),
+    new RegExp(
+      String.raw`\b${listingAction}\b.{0,180}\b(?:BSE\s+SME|NSE\s+EMERGE)\b`,
+      "g"
+    ),
+    new RegExp(
+      String.raw`\b${exchange}\b.{0,120}\b${smePlatform}\b.{0,180}\b${listingAction}\b`,
+      "g"
+    ),
   ];
 
   const mainboardPatterns = [
-    /\bMAIN\s*BOARD\s+(?:OF\s+)?(?:THE\s+)?(?:NATIONAL\s+STOCK\s+EXCHANGE|NSE|BSE)\b/g,
-    /\b(?:NATIONAL\s+STOCK\s+EXCHANGE|NSE|BSE)\b.{0,100}\bMAIN\s*BOARD\b/g,
-    /\bMAIN\s+BOARD\s+SEGMENT\b/g,
+    new RegExp(
+      String.raw`\b${listingAction}\b.{0,180}\b${mainboardPlatform}\b.{0,120}\b${exchange}\b`,
+      "g"
+    ),
+    new RegExp(
+      String.raw`\b${listingAction}\b.{0,180}\b${exchange}\b.{0,120}\b${mainboardPlatform}\b`,
+      "g"
+    ),
+    new RegExp(
+      String.raw`\b${exchange}\b.{0,120}\b${mainboardPlatform}\b.{0,180}\b${listingAction}\b`,
+      "g"
+    ),
   ];
 
   const smeSignals: string[] = [];
@@ -363,7 +380,12 @@ function classifyIpoType(text: string): {
   if (smeSignals.length > 0 && mainboardSignals.length > 0) {
     return {
       ipoType: null,
-      signals: [...smeSignals, ...mainboardSignals],
+      signals: [
+        ...new Set([
+          ...smeSignals,
+          ...mainboardSignals,
+        ]),
+      ],
     };
   }
 
@@ -514,7 +536,7 @@ async function fetchDocumentClassification(
           continue;
         }
 
-        // Never classify a PDF until its issuer matches strictly.
+        // Issuer identity must pass before IPO type classification.
         if (!isPdfIssuerMatch(companyName, pdfText)) {
           issuerMismatches++;
           continue;
@@ -524,8 +546,7 @@ async function fetchDocumentClassification(
 
         const classification = classifyIpoType(pdfText);
 
-        // Select only a PDF whose issuer has passed strict matching.
-        // Prefer a PDF with an explicit IPO type signal.
+        // Prefer a matching issuer PDF with an explicit type signal.
         if (!selectedPdfUrl || classification.ipoType) {
           selectedPdfUrl = pdfUrl;
           selectedPdfHash = sha256(buffer);
@@ -533,6 +554,8 @@ async function fetchDocumentClassification(
 
         if (classification.ipoType) {
           detectedTypes.push(classification.ipoType);
+          allSignals.push(...classification.signals);
+        } else if (classification.signals.length > 0) {
           allSignals.push(...classification.signals);
         }
       } catch (error) {
@@ -572,7 +595,7 @@ async function fetchDocumentClassification(
         pdfUrl: selectedPdfUrl,
         ipoType: null,
         status: "pdf_found_type_not_explicit",
-        signals: [],
+        signals: [...new Set(allSignals)],
         pdfHash: selectedPdfHash,
       };
     }
@@ -659,57 +682,6 @@ async function writeLog(
       error.message
     );
   }
-}
-
-async function runAutomaticLinking(): Promise<AutomaticLinkingResult> {
-  const result: AutomaticLinkingResult = {
-    success: false,
-    candidateLinking: null,
-    evidenceLinking: null,
-    error: null,
-  };
-
-  try {
-    const candidateResult = await supabaseAdmin.rpc(
-      "link_ipo_queue_candidates"
-    );
-
-    if (candidateResult.error) {
-      throw new Error(
-        `Candidate linking failed: ${candidateResult.error.message}`
-      );
-    }
-
-    result.candidateLinking = candidateResult.data;
-
-    const evidenceResult = await supabaseAdmin.rpc(
-      "link_ipo_source_evidence_candidates"
-    );
-
-    if (evidenceResult.error) {
-      throw new Error(
-        `Evidence linking failed: ${evidenceResult.error.message}`
-      );
-    }
-
-    result.evidenceLinking = evidenceResult.data;
-    result.success = true;
-  } catch (error) {
-    result.error =
-      error instanceof Error
-        ? error.message
-        : "Unknown automatic linking error";
-  }
-
-  await writeLog(
-    "SEBI Automatic Candidate Evidence Linking",
-    result.success ? "success" : "failed",
-    result.success
-      ? "Automatic candidate and eligible evidence linking completed. Verification and publication unchanged."
-      : result.error || "Automatic linking failed."
-  );
-
-  return result;
 }
 
 async function collectIpos() {
@@ -885,20 +857,23 @@ async function collectIpos() {
       if (result.queue_inserted === true) inserted++;
       else duplicates++;
 
-      if (result.evidence_inserted === true) evidenceInserted++;
-      else evidenceDuplicates++;
+      if (result.evidence_inserted === true) {
+        evidenceInserted++;
+      } else {
+        evidenceDuplicates++;
+      }
 
       if (document.pdfUrl) {
-        const hasVerifiedType = document.ipoType !== null;
+        const hasDetectedType = document.ipoType !== null;
 
         const documentEvidence = {
           source_name: "SEBI",
           source_url: document.pdfUrl,
-          evidence_type: hasVerifiedType
+          evidence_type: hasDetectedType
             ? "drhp_document_ipo_type"
             : "drhp_document",
-          field_name: hasVerifiedType ? "ipo_type" : "document_url",
-          field_value: hasVerifiedType
+          field_name: hasDetectedType ? "ipo_type" : "document_url",
+          field_value: hasDetectedType
             ? document.ipoType
             : document.pdfUrl,
           issuer_name: filing.companyName,
@@ -923,6 +898,8 @@ async function collectIpos() {
             issuer_match_verified: true,
             classification_method:
               "exact_issuer_phrase_in_pdf_opening_text",
+            ipo_type_method:
+              "explicit_listing_statement_in_pdf_opening_text",
           },
         };
 
@@ -959,9 +936,17 @@ async function collectIpos() {
       }
     }
 
-    // Automatically link eligible queue records and evidence.
-    // This does not verify evidence or publish IPO records.
-    const automaticLinking = await runAutomaticLinking();
+    // Candidate and evidence linking is intentionally disabled here.
+    // It must only be re-enabled after issue-level identity safeguards
+    // and matching RPC behavior are separately approved and tested.
+    const automaticLinking = {
+      success: false,
+      skipped: true,
+      candidateLinking: null,
+      evidenceLinking: null,
+      error:
+        "Automatic linking is temporarily disabled pending issue-identity safety review.",
+    };
 
     const collectionMessage =
       `Detected: ${detected}, Inserted: ${inserted}, ` +
@@ -996,12 +981,9 @@ async function collectIpos() {
       collectionMessage
     );
 
-    const overallSuccess =
-      automaticLinking.success && !matchingError;
-
     return jsonResponse({
       success: true,
-      status: overallSuccess ? "success" : "partial_success",
+      status: matchingError ? "partial_success" : "success",
       collection: {
         success: true,
         detected,

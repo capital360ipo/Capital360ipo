@@ -1,4 +1,3 @@
-
 import "server-only";
 
 import { createHash } from "crypto";
@@ -14,7 +13,10 @@ export const dynamic = "force-dynamic";
 const MAX_PDF_SIZE = 15 * 1024 * 1024;
 const MAX_TEXT_SIZE = 2_000_000;
 const BATCH_SIZE = 5;
-const OPENING_TEXT_SIZE = 20_000;
+
+const FIRST_PAGE_MAX_TEXT = 8000;
+const TITLE_TEXT_SIZE = 2500;
+const FIRST_PAGE_PREVIEW_SIZE = 1200;
 
 const SEBI_HOSTS = new Set([
   "www.sebi.gov.in",
@@ -48,6 +50,42 @@ type UnderlyingDocumentType =
   | "other"
   | null;
 
+type AuditResult = {
+  evidence_id: string;
+  issuer_name: string | null;
+  source_url: string | null;
+  previous_validation_status: string;
+  previous_document_status: unknown;
+
+  audit_status: string;
+  issuer_text_match: boolean;
+  issuer_identity_status: "unverified";
+
+  document_classification_status:
+    | "ambiguous"
+    | "unverified";
+
+  document_type: DocumentType;
+  underlying_document_type: UnderlyingDocumentType;
+
+  classification_note?: string;
+  classification_signals?: string[];
+
+  first_page_extraction?: "available" | "unavailable";
+  first_page_text_preview?: string | null;
+
+  detected_ipo_type: null;
+  ipo_type_candidate?: "Mainboard" | "SME" | null;
+  ipo_type_status?: "candidate_only" | "conflict" | "not_explicit";
+  ipo_type_signals?: string[];
+
+  classification_source_url?: string | null;
+  pdf_sha256?: string;
+  matching_method?: string;
+
+  manual_review_required: boolean;
+};
+
 function jsonResponse(body: unknown, status = 200) {
   return NextResponse.json(body, {
     status,
@@ -58,7 +96,9 @@ function jsonResponse(body: unknown, status = 200) {
 }
 
 function sha256(buffer: Buffer): string {
-  return createHash("sha256").update(buffer).digest("hex");
+  return createHash("sha256")
+    .update(buffer)
+    .digest("hex");
 }
 
 function normalizeText(value: string): string {
@@ -90,7 +130,8 @@ function normalizeIssuerTokens(value: string): string[] {
         .split(" ")
         .filter(
           (token) =>
-            token.length > 1 && !ignored.has(token)
+            token.length > 1 &&
+            !ignored.has(token)
         )
     ),
   ];
@@ -102,14 +143,19 @@ function checkIssuerTextMatch(
 ): boolean {
   const tokens = normalizeIssuerTokens(issuerName);
 
-  if (tokens.length < 2) return false;
+  if (tokens.length < 2) {
+    return false;
+  }
 
   const phrase = tokens.join(" ");
+
   const openingText = normalizeText(
     pdfText.slice(0, 30_000)
   );
 
-  return ` ${openingText} `.includes(` ${phrase} `);
+  return ` ${openingText} `.includes(
+    ` ${phrase} `
+  );
 }
 
 function isValidPdfUrl(value: string): boolean {
@@ -173,7 +219,9 @@ async function downloadPdf(url: string): Promise<Buffer> {
     while (true) {
       const { done, value } = await reader.read();
 
-      if (done) break;
+      if (done) {
+        break;
+      }
 
       totalSize += value.length;
 
@@ -201,8 +249,8 @@ async function downloadPdf(url: string): Promise<Buffer> {
 }
 
 /**
- * This function detects phrases only.
- * It does not establish legal or official verification.
+ * Phrase detection only.
+ * It never establishes official verification.
  */
 function detectUnderlyingDocument(
   text: string
@@ -264,21 +312,21 @@ function detectUnderlyingDocument(
   };
 }
 
-function classifyDocument(pdfText: string): {
+/**
+ * V3:
+ * Classification is based only on the first-page
+ * title area, not the complete PDF.
+ *
+ * Phrase detection is not official verification.
+ */
+function classifyDocument(titleText: string): {
   document_type: DocumentType;
   underlying_document_type: UnderlyingDocumentType;
-  classification_status:
-    | "ambiguous"
-    | "unverified";
+  classification_status: "ambiguous" | "unverified";
   classification_signals: string[];
   classification_note: string;
 } {
-  const openingText = pdfText.slice(
-    0,
-    OPENING_TEXT_SIZE
-  );
-
-  const normalized = normalizeText(openingText);
+  const normalized = normalizeText(titleText);
   const signals: string[] = [];
 
   const candidates = new Set<DocumentType>();
@@ -315,21 +363,21 @@ function classifyDocument(pdfText: string): {
   ];
 
   for (const item of titlePatterns) {
-    if (item.pattern.test(openingText)) {
+    if (item.pattern.test(normalized)) {
       candidates.add(item.type);
       signals.push(item.signal);
     }
   }
 
-  const addendumPattern = /\baddendum\b/i;
-  const hasAddendum = addendumPattern.test(openingText);
+  const hasAddendum =
+    /\baddendum\b/i.test(normalized);
 
   if (hasAddendum) {
     signals.push("addendum_phrase");
   }
 
   const underlying = detectUnderlyingDocument(
-    openingText
+    normalized
   );
 
   signals.push(...underlying.signals);
@@ -341,7 +389,7 @@ function classifyDocument(pdfText: string): {
       classification_status: "ambiguous",
       classification_signals: signals,
       classification_note:
-        "Multiple document-type phrases detected. Manual title review required.",
+        "Multiple document-type phrases detected in first-page title area. Manual review required.",
     };
   }
 
@@ -352,19 +400,18 @@ function classifyDocument(pdfText: string): {
       classification_status: "ambiguous",
       classification_signals: signals,
       classification_note:
-        "Addendum phrase detected. The document title and related filing require manual review.",
+        "Addendum phrase detected. Related filing and title require manual review.",
     };
   }
 
   if (candidates.size === 0) {
-    // A generic "prospectus" mention is not enough.
     return {
       document_type: null,
       underlying_document_type: underlying.candidate,
       classification_status: "unverified",
       classification_signals: signals,
       classification_note:
-        "No sufficiently specific document-type phrase detected in opening text.",
+        "No sufficiently specific document title detected in first-page title area.",
     };
   }
 
@@ -376,18 +423,18 @@ function classifyDocument(pdfText: string): {
     classification_status: "ambiguous",
     classification_signals: signals,
     classification_note:
-      "Document-type phrase detected. Automated detection is not official verification; manual title review is required.",
+      "A document-type phrase was detected in the first-page title area. This is only a candidate, not official verification.",
   };
 }
 
-function detectIpoType(pdfText: string): {
+function detectIpoType(firstPageText: string): {
   candidate: "Mainboard" | "SME" | null;
   status: "candidate_only" | "conflict" | "not_explicit";
   signals: string[];
 } {
-  const text = pdfText.slice(
+  const text = firstPageText.slice(
     0,
-    OPENING_TEXT_SIZE
+    FIRST_PAGE_MAX_TEXT
   );
 
   const signals: string[] = [];
@@ -455,7 +502,9 @@ function detectIpoType(pdfText: string): {
   };
 }
 
-async function auditEvidence(record: EvidenceRecord) {
+async function auditEvidence(
+  record: EvidenceRecord
+): Promise<AuditResult> {
   const base = {
     evidence_id: record.id,
     issuer_name: record.issuer_name,
@@ -478,6 +527,7 @@ async function auditEvidence(record: EvidenceRecord) {
       document_type: null,
       underlying_document_type: null,
       detected_ipo_type: null,
+      manual_review_required: true,
     };
   }
 
@@ -491,16 +541,18 @@ async function auditEvidence(record: EvidenceRecord) {
       document_type: null,
       underlying_document_type: null,
       detected_ipo_type: null,
+      manual_review_required: true,
     };
   }
 
   try {
     const buffer = await downloadPdf(record.source_url);
 
-    let parsed;
+    // Parse complete PDF for issuer text matching.
+    let fullParsed;
 
     try {
-      parsed = await pdfParse(buffer);
+      fullParsed = await pdfParse(buffer);
     } catch {
       return {
         ...base,
@@ -512,13 +564,13 @@ async function auditEvidence(record: EvidenceRecord) {
         underlying_document_type: null,
         detected_ipo_type: null,
         pdf_sha256: sha256(buffer),
+        manual_review_required: true,
       };
     }
 
-    const pdfText = parsed.text.slice(
-      0,
-      MAX_TEXT_SIZE
-    );
+    const pdfText = String(
+      fullParsed.text || ""
+    ).slice(0, MAX_TEXT_SIZE);
 
     if (!pdfText.trim()) {
       return {
@@ -531,7 +583,24 @@ async function auditEvidence(record: EvidenceRecord) {
         underlying_document_type: null,
         detected_ipo_type: null,
         pdf_sha256: sha256(buffer),
+        manual_review_required: true,
       };
+    }
+
+    // Parse only page 1 separately.
+    let firstPageText = "";
+
+    try {
+      const firstPageParsed = await pdfParse(
+        buffer,
+        { max: 1 }
+      );
+
+      firstPageText = String(
+        firstPageParsed.text || ""
+      ).slice(0, FIRST_PAGE_MAX_TEXT);
+    } catch {
+      firstPageText = "";
     }
 
     const issuerTextMatch = checkIssuerTextMatch(
@@ -539,8 +608,19 @@ async function auditEvidence(record: EvidenceRecord) {
       pdfText
     );
 
-    const classification = classifyDocument(pdfText);
-    const ipoType = detectIpoType(pdfText);
+    // Only the first-page title area is used
+    // for document-type classification.
+    const titleText = firstPageText.slice(
+      0,
+      TITLE_TEXT_SIZE
+    );
+
+    const classification = classifyDocument(
+      titleText
+    );
+
+    // IPO type signals are also taken from page 1.
+    const ipoType = detectIpoType(firstPageText);
 
     return {
       ...base,
@@ -549,11 +629,9 @@ async function auditEvidence(record: EvidenceRecord) {
         ? "issuer_name_text_match_manual_review_required"
         : "issuer_name_not_found_manual_review",
 
-      // Text matching is not legal issuer verification.
       issuer_text_match: issuerTextMatch,
       issuer_identity_status: "unverified",
 
-      // Phrase detection is not official document verification.
       document_classification_status:
         classification.classification_status,
 
@@ -571,7 +649,17 @@ async function auditEvidence(record: EvidenceRecord) {
       classification_signals:
         classification.classification_signals,
 
-      // IPO type remains a candidate only.
+      first_page_extraction: firstPageText.trim()
+        ? "available"
+        : "unavailable",
+
+      first_page_text_preview: firstPageText
+        ? firstPageText.slice(
+            0,
+            FIRST_PAGE_PREVIEW_SIZE
+          )
+        : null,
+
       detected_ipo_type: null,
 
       ipo_type_candidate: issuerTextMatch
@@ -585,14 +673,15 @@ async function auditEvidence(record: EvidenceRecord) {
       ipo_type_signals: ipoType.signals,
 
       classification_source_url:
-        issuerTextMatch && classification.document_type
+        issuerTextMatch &&
+        classification.document_type
           ? record.source_url
           : null,
 
       pdf_sha256: sha256(buffer),
 
       matching_method:
-        "normalized_issuer_phrase_in_pdf_opening_text",
+        "normalized_issuer_phrase_in_full_pdf_opening_text",
 
       manual_review_required: true,
     };
@@ -610,6 +699,7 @@ async function auditEvidence(record: EvidenceRecord) {
 
     return {
       ...base,
+
       audit_status: allowedErrors.has(message)
         ? message.toLowerCase()
         : "fetch_failed",
@@ -620,6 +710,7 @@ async function auditEvidence(record: EvidenceRecord) {
       document_type: null,
       underlying_document_type: null,
       detected_ipo_type: null,
+
       manual_review_required: true,
     };
   }
@@ -654,6 +745,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    // READ-ONLY SELECT ONLY.
     const {
       data,
       error,
@@ -682,10 +774,13 @@ export async function GET(request: NextRequest) {
     }
 
     const records = (data || []) as EvidenceRecord[];
-    const results = [];
+
+    const results: AuditResult[] = [];
 
     for (const record of records) {
-      results.push(await auditEvidence(record));
+      results.push(
+        await auditEvidence(record)
+      );
     }
 
     const issuerTextMatches = results.filter(
@@ -696,17 +791,20 @@ export async function GET(request: NextRequest) {
       (item) => Boolean(item.document_type)
     ).length;
 
-    
-const manualReviewRequired = results.filter(
-  (item) =>
-    "manual_review_required" in item &&
-    item.manual_review_required === true
-).length;
+    const firstPageAvailable = results.filter(
+      (item) =>
+        item.first_page_extraction === "available"
+    ).length;
 
+    const manualReviewRequired = results.filter(
+      (item) =>
+        item.manual_review_required === true
+    ).length;
 
     return jsonResponse({
       success: true,
-      mode: "STRICT_READ_ONLY_DRY_RUN_V2",
+
+      mode: "STRICT_READ_ONLY_DRY_RUN_V3",
 
       database_writes: false,
       database_updates: 0,
@@ -716,12 +814,17 @@ const manualReviewRequired = results.filter(
       total_matching_records: count ?? 0,
       batch_size: BATCH_SIZE,
       offset,
+
       checked: results.length,
 
       issuer_text_matches: issuerTextMatches,
       issuer_identity_verified: 0,
+
+      first_page_extracted: firstPageAvailable,
+
       document_detected: documentDetected,
       document_officially_verified: 0,
+
       manual_review_required: manualReviewRequired,
 
       next_offset:
@@ -734,7 +837,7 @@ const manualReviewRequired = results.filter(
     });
   } catch (error) {
     console.error(
-      "SEBI strict evidence dry run failed:",
+      "SEBI strict evidence dry run V3 failed:",
       error
     );
 

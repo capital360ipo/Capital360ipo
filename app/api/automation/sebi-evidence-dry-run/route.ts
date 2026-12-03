@@ -696,9 +696,13 @@ export async function GET(request: NextRequest) {
       (item) => Boolean(item.document_type)
     ).length;
 
-    const manualReviewRequired = results.filter(
-      (item) => item.manual_review_required === true
-    ).length;
+    
+const manualReviewRequired = results.filter(
+  (item) =>
+    "manual_review_required" in item &&
+    item.manual_review_required === true
+).length;
+
 
     return jsonResponse({
       success: true,

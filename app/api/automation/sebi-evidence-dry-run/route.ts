@@ -12,8 +12,9 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const MAX_PDF_SIZE = 15 * 1024 * 1024;
-const BATCH_SIZE = 5;
 const MAX_TEXT_SIZE = 2_000_000;
+const BATCH_SIZE = 5;
+const OPENING_TEXT_SIZE = 20_000;
 
 const SEBI_HOSTS = new Set([
   "www.sebi.gov.in",
@@ -95,7 +96,7 @@ function normalizeIssuerTokens(value: string): string[] {
   ];
 }
 
-function isIssuerMatch(
+function checkIssuerTextMatch(
   issuerName: string,
   pdfText: string
 ): boolean {
@@ -199,125 +200,195 @@ async function downloadPdf(url: string): Promise<Buffer> {
   return buffer;
 }
 
+/**
+ * This function detects phrases only.
+ * It does not establish legal or official verification.
+ */
 function detectUnderlyingDocument(
   text: string
-): UnderlyingDocumentType {
-  const udrhpPattern =
-    /\bupdated\s+draft\s+red\s+herring\s+prospectus\s*[-–]?\s*i\b|\budrhp\s*[-–]?\s*i\b/i;
+): {
+  candidate: UnderlyingDocumentType;
+  signals: string[];
+  ambiguous: boolean;
+} {
+  const signals: string[] = [];
+  const candidates = new Set<UnderlyingDocumentType>();
 
-  const drhpPattern =
-    /\bdraft\s+red\s+herring\s+prospectus\b|\bdrhp\b/i;
+  const patterns: Array<{
+    type: UnderlyingDocumentType;
+    pattern: RegExp;
+    signal: string;
+  }> = [
+    {
+      type: "udrhp_i",
+      pattern:
+        /\bupdated\s+draft\s+red\s+herring\s+prospectus\s*[-–]?\s*i\b|\budrhp\s*[-–]?\s*i\b/i,
+      signal: "underlying_udrhp_i_phrase",
+    },
+    {
+      type: "drhp",
+      pattern:
+        /\bdraft\s+red\s+herring\s+prospectus\b|\bdrhp\b/i,
+      signal: "underlying_drhp_phrase",
+    },
+    {
+      type: "rhp",
+      pattern:
+        /\bred\s+herring\s+prospectus\b|\brhp\b/i,
+      signal: "underlying_rhp_phrase",
+    },
+  ];
 
-  const rhpPattern =
-    /\bred\s+herring\s+prospectus\b|\brhp\b/i;
+  for (const item of patterns) {
+    if (item.pattern.test(text)) {
+      candidates.add(item.type);
+      signals.push(item.signal);
+    }
+  }
 
-  const prospectusPattern =
-    /\bprospectus\b/i;
+  if (candidates.size > 1) {
+    return {
+      candidate: null,
+      signals,
+      ambiguous: true,
+    };
+  }
 
-  if (udrhpPattern.test(text)) return "udrhp_i";
-
-  if (drhpPattern.test(text)) return "drhp";
-
-  if (rhpPattern.test(text)) return "rhp";
-
-  if (prospectusPattern.test(text)) return "prospectus";
-
-  return null;
+  return {
+    candidate:
+      candidates.size === 1
+        ? [...candidates][0]
+        : null,
+    signals,
+    ambiguous: false,
+  };
 }
 
 function classifyDocument(pdfText: string): {
   document_type: DocumentType;
   underlying_document_type: UnderlyingDocumentType;
   classification_status:
-    | "verified"
     | "ambiguous"
     | "unverified";
   classification_signals: string[];
+  classification_note: string;
 } {
-  const text = pdfText.slice(0, 100_000);
+  const openingText = pdfText.slice(
+    0,
+    OPENING_TEXT_SIZE
+  );
 
+  const normalized = normalizeText(openingText);
   const signals: string[] = [];
 
-  const abridgedPattern =
-    /\bdraft\s+abridged\s+prospectus\b|\babridged\s+prospectus\b/i;
+  const candidates = new Set<DocumentType>();
 
-  const udrhpPattern =
-    /\bupdated\s+draft\s+red\s+herring\s+prospectus\s*[-–]?\s*i\b|\budrhp\s*[-–]?\s*i\b/i;
+  const titlePatterns: Array<{
+    type: DocumentType;
+    pattern: RegExp;
+    signal: string;
+  }> = [
+    {
+      type: "draft_abridged_prospectus",
+      pattern:
+        /\bdraft\s+abridged\s+prospectus\b/i,
+      signal: "draft_abridged_prospectus_phrase",
+    },
+    {
+      type: "udrhp_i",
+      pattern:
+        /\bupdated\s+draft\s+red\s+herring\s+prospectus\s*[-–]?\s*i\b|\budrhp\s*[-–]?\s*i\b/i,
+      signal: "udrhp_i_phrase",
+    },
+    {
+      type: "drhp",
+      pattern:
+        /\bdraft\s+red\s+herring\s+prospectus\b|\bdrhp\b/i,
+      signal: "drhp_phrase",
+    },
+    {
+      type: "rhp",
+      pattern:
+        /\bred\s+herring\s+prospectus\b|\brhp\b/i,
+      signal: "rhp_phrase",
+    },
+  ];
 
-  const drhpPattern =
-    /\bdraft\s+red\s+herring\s+prospectus\b|\bdrhp\b/i;
-
-  const rhpPattern =
-    /\bred\s+herring\s+prospectus\b|\brhp\b/i;
-
-  const prospectusPattern =
-    /\bprospectus\b/i;
+  for (const item of titlePatterns) {
+    if (item.pattern.test(openingText)) {
+      candidates.add(item.type);
+      signals.push(item.signal);
+    }
+  }
 
   const addendumPattern = /\baddendum\b/i;
+  const hasAddendum = addendumPattern.test(openingText);
 
-  const underlying = detectUnderlyingDocument(text);
-
-  let documentType: DocumentType = null;
-
-  let status: "verified" | "ambiguous" | "unverified" =
-    "unverified";
-
-  if (abridgedPattern.test(text)) {
-    documentType = "draft_abridged_prospectus";
-    signals.push("abridged_prospectus_phrase");
-
-    if (underlying) {
-      signals.push(`underlying_${underlying}_phrase`);
-    }
-
-    status = "verified";
-  } else if (udrhpPattern.test(text)) {
-    documentType = "udrhp_i";
-    signals.push("udrhp_i_phrase");
-    status = "verified";
-  } else if (drhpPattern.test(text)) {
-    documentType = "drhp";
-    signals.push("drhp_phrase");
-    status = "verified";
-  } else if (rhpPattern.test(text)) {
-    documentType = "rhp";
-    signals.push("rhp_phrase");
-    status = "verified";
-  } else if (prospectusPattern.test(text)) {
-    documentType = "prospectus";
-    signals.push("prospectus_phrase");
-    status = "verified";
-  }
-
-  if (addendumPattern.test(text)) {
+  if (hasAddendum) {
     signals.push("addendum_phrase");
-
-    if (documentType) {
-      status = "ambiguous";
-    } else {
-      documentType = "addendum";
-      status = "verified";
-    }
   }
 
-  if (!documentType) {
-    signals.push("document_type_not_explicit");
+  const underlying = detectUnderlyingDocument(
+    openingText
+  );
+
+  signals.push(...underlying.signals);
+
+  if (candidates.size > 1) {
+    return {
+      document_type: null,
+      underlying_document_type: null,
+      classification_status: "ambiguous",
+      classification_signals: signals,
+      classification_note:
+        "Multiple document-type phrases detected. Manual title review required.",
+    };
   }
+
+  if (hasAddendum) {
+    return {
+      document_type: "addendum",
+      underlying_document_type: underlying.candidate,
+      classification_status: "ambiguous",
+      classification_signals: signals,
+      classification_note:
+        "Addendum phrase detected. The document title and related filing require manual review.",
+    };
+  }
+
+  if (candidates.size === 0) {
+    // A generic "prospectus" mention is not enough.
+    return {
+      document_type: null,
+      underlying_document_type: underlying.candidate,
+      classification_status: "unverified",
+      classification_signals: signals,
+      classification_note:
+        "No sufficiently specific document-type phrase detected in opening text.",
+    };
+  }
+
+  const candidate = [...candidates][0];
 
   return {
-    document_type: documentType,
-    underlying_document_type: underlying,
-    classification_status: status,
+    document_type: candidate,
+    underlying_document_type: underlying.candidate,
+    classification_status: "ambiguous",
     classification_signals: signals,
+    classification_note:
+      "Document-type phrase detected. Automated detection is not official verification; manual title review is required.",
   };
 }
 
 function detectIpoType(pdfText: string): {
-  detected_ipo_type: "Mainboard" | "SME" | null;
-  ipo_type_status: "explicit" | "conflict" | "not_explicit";
-  ipo_type_signals: string[];
+  candidate: "Mainboard" | "SME" | null;
+  status: "candidate_only" | "conflict" | "not_explicit";
+  signals: string[];
 } {
-  const text = pdfText.slice(0, 100_000);
+  const text = pdfText.slice(
+    0,
+    OPENING_TEXT_SIZE
+  );
 
   const signals: string[] = [];
 
@@ -336,7 +407,9 @@ function detectIpoType(pdfText: string): {
   const hasSme = smePatterns.some((pattern) => {
     const match = text.match(pattern);
 
-    if (match) signals.push(`SME:${match[0]}`);
+    if (match) {
+      signals.push(`SME:${match[0]}`);
+    }
 
     return Boolean(match);
   });
@@ -344,39 +417,41 @@ function detectIpoType(pdfText: string): {
   const hasMainboard = mainboardPatterns.some((pattern) => {
     const match = text.match(pattern);
 
-    if (match) signals.push(`Mainboard:${match[0]}`);
+    if (match) {
+      signals.push(`Mainboard:${match[0]}`);
+    }
 
     return Boolean(match);
   });
 
   if (hasSme && hasMainboard) {
     return {
-      detected_ipo_type: null,
-      ipo_type_status: "conflict",
-      ipo_type_signals: signals,
+      candidate: null,
+      status: "conflict",
+      signals,
     };
   }
 
   if (hasSme) {
     return {
-      detected_ipo_type: "SME",
-      ipo_type_status: "explicit",
-      ipo_type_signals: signals,
+      candidate: "SME",
+      status: "candidate_only",
+      signals,
     };
   }
 
   if (hasMainboard) {
     return {
-      detected_ipo_type: "Mainboard",
-      ipo_type_status: "explicit",
-      ipo_type_signals: signals,
+      candidate: "Mainboard",
+      status: "candidate_only",
+      signals,
     };
   }
 
   return {
-    detected_ipo_type: null,
-    ipo_type_status: "not_explicit",
-    ipo_type_signals: [],
+    candidate: null,
+    status: "not_explicit",
+    signals: [],
   };
 }
 
@@ -390,10 +465,14 @@ async function auditEvidence(record: EvidenceRecord) {
       record.metadata?.document_status ?? null,
   };
 
-  if (!record.source_url || !isValidPdfUrl(record.source_url)) {
+  if (
+    !record.source_url ||
+    !isValidPdfUrl(record.source_url)
+  ) {
     return {
       ...base,
       audit_status: "rejected_pdf_url",
+      issuer_text_match: false,
       issuer_identity_status: "unverified",
       document_classification_status: "unverified",
       document_type: null,
@@ -406,6 +485,7 @@ async function auditEvidence(record: EvidenceRecord) {
     return {
       ...base,
       audit_status: "issuer_name_missing",
+      issuer_text_match: false,
       issuer_identity_status: "unverified",
       document_classification_status: "unverified",
       document_type: null,
@@ -425,6 +505,7 @@ async function auditEvidence(record: EvidenceRecord) {
       return {
         ...base,
         audit_status: "pdf_parse_failed",
+        issuer_text_match: false,
         issuer_identity_status: "unverified",
         document_classification_status: "unverified",
         document_type: null,
@@ -434,12 +515,16 @@ async function auditEvidence(record: EvidenceRecord) {
       };
     }
 
-    const pdfText = parsed.text.slice(0, MAX_TEXT_SIZE);
+    const pdfText = parsed.text.slice(
+      0,
+      MAX_TEXT_SIZE
+    );
 
     if (!pdfText.trim()) {
       return {
         ...base,
         audit_status: "empty_pdf_text",
+        issuer_text_match: false,
         issuer_identity_status: "unverified",
         document_classification_status: "unverified",
         document_type: null,
@@ -449,7 +534,7 @@ async function auditEvidence(record: EvidenceRecord) {
       };
     }
 
-    const issuerMatch = isIssuerMatch(
+    const issuerTextMatch = checkIssuerTextMatch(
       record.issuer_name,
       pdfText
     );
@@ -459,52 +544,63 @@ async function auditEvidence(record: EvidenceRecord) {
 
     return {
       ...base,
-      audit_status: issuerMatch
-        ? "issuer_match"
-        : "issuer_mismatch",
 
-      issuer_identity_status: issuerMatch
-        ? "verified"
-        : "conflict",
+      audit_status: issuerTextMatch
+        ? "issuer_name_text_match_manual_review_required"
+        : "issuer_name_not_found_manual_review",
 
-      document_classification_status: issuerMatch
-        ? classification.classification_status
-        : "unverified",
+      // Text matching is not legal issuer verification.
+      issuer_text_match: issuerTextMatch,
+      issuer_identity_status: "unverified",
 
-      document_type: issuerMatch
+      // Phrase detection is not official document verification.
+      document_classification_status:
+        classification.classification_status,
+
+      document_type: issuerTextMatch
         ? classification.document_type
         : null,
 
-      underlying_document_type: issuerMatch
+      underlying_document_type: issuerTextMatch
         ? classification.underlying_document_type
         : null,
 
-      detected_ipo_type: issuerMatch
-        ? ipoType.detected_ipo_type
-        : null,
-
-      ipo_type_status: issuerMatch
-        ? ipoType.ipo_type_status
-        : "not_explicit",
+      classification_note:
+        classification.classification_note,
 
       classification_signals:
         classification.classification_signals,
 
-      ipo_type_signals: ipoType.ipo_type_signals,
+      // IPO type remains a candidate only.
+      detected_ipo_type: null,
+
+      ipo_type_candidate: issuerTextMatch
+        ? ipoType.candidate
+        : null,
+
+      ipo_type_status: issuerTextMatch
+        ? ipoType.status
+        : "not_explicit",
+
+      ipo_type_signals: ipoType.signals,
 
       classification_source_url:
-        classification.document_type
+        issuerTextMatch && classification.document_type
           ? record.source_url
           : null,
 
       pdf_sha256: sha256(buffer),
 
       matching_method:
-        "exact_issuer_phrase_in_pdf_opening_text",
+        "normalized_issuer_phrase_in_pdf_opening_text",
+
+      manual_review_required: true,
     };
   } catch (error) {
     const message =
-      error instanceof Error ? error.message : "UNKNOWN_ERROR";
+      error instanceof Error
+        ? error.message
+        : "UNKNOWN_ERROR";
 
     const allowedErrors = new Set([
       "PDF_TOO_LARGE",
@@ -518,18 +614,23 @@ async function auditEvidence(record: EvidenceRecord) {
         ? message.toLowerCase()
         : "fetch_failed",
 
+      issuer_text_match: false,
       issuer_identity_status: "unverified",
       document_classification_status: "unverified",
       document_type: null,
       underlying_document_type: null,
       detected_ipo_type: null,
+      manual_review_required: true,
     };
   }
 }
 
 export async function GET(request: NextRequest) {
   try {
-    const auth = await requireApiRole(["owner", "admin"]);
+    const auth = await requireApiRole([
+      "owner",
+      "admin",
+    ]);
 
     if (!auth.authorized) {
       return auth.response;
@@ -553,7 +654,11 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const { data, error, count } = await supabaseAdmin
+    const {
+      data,
+      error,
+      count,
+    } = await supabaseAdmin
       .from("ipo_source_evidence")
       .select(
         "id, issuer_name, source_url, evidence_type, validation_status, metadata",
@@ -564,37 +669,41 @@ export async function GET(request: NextRequest) {
         "drhp_document_ipo_type",
       ])
       .eq("validation_status", "unverified")
-      .order("created_at", { ascending: true })
-      .range(offset, offset + BATCH_SIZE - 1);
+      .order("created_at", {
+        ascending: true,
+      })
+      .range(
+        offset,
+        offset + BATCH_SIZE - 1
+      );
 
     if (error) {
       throw new Error(error.message);
     }
 
     const records = (data || []) as EvidenceRecord[];
-
     const results = [];
 
     for (const record of records) {
       results.push(await auditEvidence(record));
     }
 
-    const issuerMatches = results.filter(
-      (item) => item.issuer_identity_status === "verified"
+    const issuerTextMatches = results.filter(
+      (item) => item.issuer_text_match === true
     ).length;
 
-    const issuerMismatches = results.filter(
-      (item) => item.issuer_identity_status === "conflict"
+    const documentDetected = results.filter(
+      (item) => Boolean(item.document_type)
     ).length;
 
-    const classified = results.filter(
-      (item) =>
-        item.document_classification_status === "verified"
+    const manualReviewRequired = results.filter(
+      (item) => item.manual_review_required === true
     ).length;
 
     return jsonResponse({
       success: true,
-      mode: "READ_ONLY_DRY_RUN",
+      mode: "STRICT_READ_ONLY_DRY_RUN_V2",
+
       database_writes: false,
       database_updates: 0,
       database_inserts: 0,
@@ -605,24 +714,31 @@ export async function GET(request: NextRequest) {
       offset,
       checked: results.length,
 
-      issuer_matches: issuerMatches,
-      issuer_mismatches: issuerMismatches,
-      document_classified: classified,
+      issuer_text_matches: issuerTextMatches,
+      issuer_identity_verified: 0,
+      document_detected: documentDetected,
+      document_officially_verified: 0,
+      manual_review_required: manualReviewRequired,
 
       next_offset:
-        count !== null && offset + BATCH_SIZE < count
+        count !== null &&
+        offset + BATCH_SIZE < count
           ? offset + BATCH_SIZE
           : null,
 
       results,
     });
   } catch (error) {
-    console.error("SEBI evidence dry run failed:", error);
+    console.error(
+      "SEBI strict evidence dry run failed:",
+      error
+    );
 
     return jsonResponse(
       {
         success: false,
-        error: "Evidence dry run failed. Check server logs.",
+        error:
+          "Strict evidence dry run failed. Check server logs.",
       },
       500
     );

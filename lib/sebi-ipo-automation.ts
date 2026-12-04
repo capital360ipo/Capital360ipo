@@ -1,3 +1,4 @@
+
 import "server-only";
 
 import { createHash } from "crypto";
@@ -11,6 +12,9 @@ const SEBI_HOSTS = new Set(["www.sebi.gov.in", "sebi.gov.in"]);
 const MAX_PAGE_SIZE = 3 * 1024 * 1024;
 const MAX_PDF_SIZE = 15 * 1024 * 1024;
 const VERIFIER_VERSION = "capital360ipo_pdf_verifier_v2";
+
+const SEBI_SAVE_CONCURRENCY = 8;
+const SEBI_COLLECTION_LIMIT = 50;
 
 export type IpoType = "SME" | "Mainboard";
 
@@ -270,13 +274,14 @@ async function saveRecord(
 /**
  * STAGE 1
  * Collect SEBI listing records only.
+ * Uses bounded concurrency to reduce Vercel timeout risk.
  * PDF processing is handled separately.
  */
 export async function collectSebiListings() {
   const response = await fetch(SEBI_URL, {
     cache: "no-store",
     redirect: "error",
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(10000),
     headers: {
       "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/2.0)",
       Accept: "text/html,application/xhtml+xml",
@@ -308,112 +313,116 @@ export async function collectSebiListings() {
     );
   }
 
+  const batch = filings.slice(0, SEBI_COLLECTION_LIMIT);
+
   let inserted = 0;
   let duplicates = 0;
   let evidenceInserted = 0;
   let evidenceDuplicates = 0;
   let queueErrors = 0;
 
-  const batch = filings.slice(0, 50);
+  let nextIndex = 0;
 
-  for (const filing of batch) {
-    try {
-      const collectedAt = new Date().toISOString();
-      const queueHash = sha256(`SEBI|${filing.sourceUrl}`);
+  async function worker() {
+    while (true) {
+      const index = nextIndex++;
 
-      const queuePayload = {
-        source_name: "SEBI",
-        source_url: filing.sourceUrl,
-        external_id: filing.sourceUrl,
-        company_name: filing.companyName,
-        ipo_type: null,
-        drhp_filed_date: filing.filingDate,
-        detected_status: "drhp_filed",
-        raw_payload: {
-          title: filing.title,
-          filing_date: filing.filingDate,
+      if (index >= batch.length) {
+        return;
+      }
+
+      const filing = batch[index];
+
+      try {
+        const collectedAt = new Date().toISOString();
+
+        const queueHash = sha256(
+          `SEBI|${filing.sourceUrl}`
+        );
+
+        const queuePayload = {
+          source_name: "SEBI",
           source_url: filing.sourceUrl,
-          source: "SEBI",
-          pdf_verification_status: "pending",
-        },
-        content_hash: queueHash,
-        review_status: "pending",
-      };
-
-      const evidencePayload = {
-        source_name: "SEBI",
-        source_url: filing.sourceUrl,
-        evidence_type: "drhp_filing_listing",
-        field_name: "drhp_filed_date",
-        field_value: filing.filingDate,
-        issuer_name: filing.companyName,
-        is_official_source: true,
-        content_hash: sha256(
-          [
-            "SEBI",
-            "DRHP_FILING_LISTING",
-            filing.sourceUrl,
-            filing.filingDate,
-            filing.title,
-          ].join("|")
-        ),
-        observed_at: collectedAt,
-        metadata: {
-          title: filing.title,
-          listing_page: SEBI_URL,
-          evidence_scope:
-            "SEBI listing entry only; PDF verification is a separate stage.",
-        },
-      };
-
-      const result = await saveRecord(queuePayload, evidencePayload);
-
-      if (result.queue_inserted) inserted++;
-      else duplicates++;
-
-      if (result.evidence_inserted) evidenceInserted++;
-      else evidenceDuplicates++;
-
-      const { data: existing, error: readError } = await supabaseAdmin
-        .from("ipo_import_queue")
-        .select("id, raw_payload")
-        .eq("id", result.queue_id)
-        .maybeSingle();
-
-      if (readError) throw new Error(readError.message);
-
-      const currentPayload =
-        existing?.raw_payload &&
-        typeof existing.raw_payload === "object"
-          ? (existing.raw_payload as Record<string, unknown>)
-          : {};
-
-      if (currentPayload.pdf_verification_status !== "completed") {
-        const nextPayload = {
-          ...currentPayload,
-          pdf_verification_status:
-            currentPayload.pdf_verification_status === "processing"
-              ? "processing"
-              : "pending",
+          external_id: filing.sourceUrl,
+          company_name: filing.companyName,
+          ipo_type: null,
+          drhp_filed_date: filing.filingDate,
+          detected_status: "drhp_filed",
+          raw_payload: {
+            title: filing.title,
+            filing_date: filing.filingDate,
+            source_url: filing.sourceUrl,
+            source: "SEBI",
+            pdf_verification_status: "pending",
+          },
+          content_hash: queueHash,
+          review_status: "pending",
         };
 
-        const { error: markerError } = await supabaseAdmin
-          .from("ipo_import_queue")
-          .update({ raw_payload: nextPayload })
-          .eq("id", result.queue_id);
+        const evidencePayload = {
+          source_name: "SEBI",
+          source_url: filing.sourceUrl,
+          evidence_type: "drhp_filing_listing",
+          field_name: "drhp_filed_date",
+          field_value: filing.filingDate,
+          issuer_name: filing.companyName,
+          is_official_source: true,
+          content_hash: sha256(
+            [
+              "SEBI",
+              "DRHP_FILING_LISTING",
+              filing.sourceUrl,
+              filing.filingDate,
+              filing.title,
+            ].join("|")
+          ),
+          observed_at: collectedAt,
+          metadata: {
+            title: filing.title,
+            listing_page: SEBI_URL,
+            evidence_scope:
+              "SEBI listing entry only; PDF verification is a separate stage.",
+          },
+        };
 
-        if (markerError) throw new Error(markerError.message);
+        const result = await saveRecord(
+          queuePayload,
+          evidencePayload
+        );
+
+        if (result.queue_inserted) {
+          inserted++;
+        } else {
+          duplicates++;
+        }
+
+        if (result.evidence_inserted) {
+          evidenceInserted++;
+        } else {
+          evidenceDuplicates++;
+        }
+      } catch (error) {
+        queueErrors++;
+
+        console.error(
+          "SEBI filing save failed:",
+          filing.companyName,
+          error instanceof Error
+            ? error.message
+            : "Unknown error"
+        );
       }
-    } catch (error) {
-      queueErrors++;
-
-      console.error(
-        "SEBI filing save failed:",
-        filing.companyName,
-        error instanceof Error ? error.message : "Unknown error"
-      );
     }
   }
+
+  const workerCount = Math.min(
+    SEBI_SAVE_CONCURRENCY,
+    batch.length
+  );
+
+  await Promise.all(
+    Array.from({ length: workerCount }, () => worker())
+  );
 
   return {
     success: true,
@@ -424,10 +433,14 @@ export async function collectSebiListings() {
     evidenceInserted,
     evidenceDuplicates,
     queueErrors,
-    remainingInListing: Math.max(0, filings.length - batch.length),
+    remainingInListing: Math.max(
+      0,
+      filings.length - batch.length
+    ),
     message:
       `Detected ${filings.length}; processed ${batch.length}; ` +
-      `inserted ${inserted}; duplicates ${duplicates}; errors ${queueErrors}. ` +
+      `inserted ${inserted}; duplicates ${duplicates}; ` +
+      `errors ${queueErrors}. ` +
       "PDF verification has not run yet.",
   };
 }
@@ -544,8 +557,6 @@ function classifyDocument(text: string): {
 
   const detectedType = unique[0];
 
-  // Database constraint allows only these underlying document types.
-  // Draft abridged prospectus is not an allowed underlying type.
   const underlying: UnderlyingDocumentType | null =
     detectedType === "draft_abridged_prospectus"
       ? null

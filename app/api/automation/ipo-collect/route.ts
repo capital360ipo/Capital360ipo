@@ -12,7 +12,10 @@ export const maxDuration = 30;
 function json(body: unknown, status = 200) {
   return NextResponse.json(body, {
     status,
-    headers: { "Cache-Control": "no-store" },
+    headers: {
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      Pragma: "no-cache",
+    },
   });
 }
 
@@ -20,16 +23,23 @@ async function logResult(
   status: "success" | "failed",
   message: string
 ) {
-  const { error } = await supabaseAdmin
-    .from("automation_logs")
-    .insert({
-      task_name: "SEBI IPO DRHP Collection",
-      status,
-      message: message.slice(0, 500),
-    });
+  try {
+    const { error } = await supabaseAdmin
+      .from("automation_logs")
+      .insert({
+        task_name: "SEBI IPO DRHP Collection",
+        status,
+        message: message.slice(0, 500),
+      });
 
-  if (error) {
-    console.error("SEBI automation log failed:", error.message);
+    if (error) {
+      console.error("SEBI automation log failed:", error.message);
+    }
+  } catch (error) {
+    console.error(
+      "SEBI automation logging exception:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
   }
 }
 
@@ -37,7 +47,9 @@ async function runCollection() {
   try {
     const collection = await collectSebiListings();
 
-    await logResult("success", collection.message);
+    const message = collection.message;
+
+    await logResult("success", message);
 
     return json({
       success: true,
@@ -45,7 +57,8 @@ async function runCollection() {
       collection,
       pdfVerification: {
         status: "not_started",
-        message: "Run the separate PDF Verification control to process pending records.",
+        message:
+          "Run the separate PDF Verification control to process pending records.",
       },
       automaticLinking: false,
       automaticVerification: false,
@@ -54,9 +67,12 @@ async function runCollection() {
     });
   } catch (error) {
     const message =
-      error instanceof Error ? error.message : "Unknown collection error";
+      error instanceof Error
+        ? error.message
+        : "Unknown collection error";
 
     console.error("SEBI listing collection failed:", message);
+
     await logResult("failed", message);
 
     return json(
@@ -74,20 +90,31 @@ export async function POST(request: NextRequest) {
   const origin = request.headers.get("origin");
 
   if (!origin || origin !== request.nextUrl.origin) {
-    return json({ success: false, error: "Invalid request origin." }, 403);
+    return json(
+      {
+        success: false,
+        error: "Invalid request origin.",
+      },
+      403
+    );
   }
 
   try {
     const auth = await requireApiRole(["owner", "admin"]);
 
-    if (!auth.authorized) return auth.response;
+    if (!auth.authorized) {
+      return auth.response;
+    }
 
     return await runCollection();
   } catch (error) {
     console.error("SEBI collection authorization failed:", error);
 
     return json(
-      { success: false, error: "Unable to authorize collection request." },
+      {
+        success: false,
+        error: "Unable to authorize collection request.",
+      },
       500
     );
   }
@@ -100,7 +127,13 @@ export async function GET(request: NextRequest) {
     !secret ||
     request.headers.get("authorization") !== `Bearer ${secret}`
   ) {
-    return json({ success: false, error: "Unauthorized cron request." }, 401);
+    return json(
+      {
+        success: false,
+        error: "Unauthorized cron request.",
+      },
+      401
+    );
   }
 
   return runCollection();

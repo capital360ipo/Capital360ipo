@@ -1,4 +1,3 @@
-
 import "server-only";
 
 import { createHash } from "crypto";
@@ -18,7 +17,6 @@ const BATCH_SIZE = 5;
 const FIRST_PAGE_MAX_TEXT = 8000;
 const FIRST_PAGE_PREVIEW_SIZE = 1200;
 const MAX_TITLE_LINES = 80;
-const QR_CONTEXT_LINES = 3;
 
 const SEBI_HOSTS = new Set([
   "www.sebi.gov.in",
@@ -240,12 +238,14 @@ async function downloadPdf(url: string): Promise<Buffer> {
 }
 
 /**
- * V5 QR instruction detection.
+ * V6:
+ * Ignore only the explicit QR instruction line.
+ * Do not exclude surrounding lines.
  *
- * QR-related paragraphs are identified across multiple extracted
- * lines. Nearby lines are excluded from title classification.
+ * This allows a genuine document heading immediately
+ * after a QR instruction to be examined.
  *
- * This remains a conservative candidate detector only.
+ * This is still a candidate detector, not verification.
  */
 
 function isQrInstruction(line: string): boolean {
@@ -260,7 +260,6 @@ function isQrInstruction(line: string): boolean {
     "scan the qr",
     "scan qr",
     "view the updated",
-    "scan this qr code",
     "please scan this qr code",
   ];
 
@@ -269,38 +268,16 @@ function isQrInstruction(line: string): boolean {
   );
 }
 
-function isQrRelatedText(line: string): boolean {
-  const normalized = normalizeText(line);
-
-  return (
-    isQrInstruction(line) ||
-    normalized.includes("updated draft red herring prospectus") ||
-    normalized.includes("draft abridged prospectus")
-  );
-}
-
-function getQrExcludedLineIndexes(
+function getQrInstructionLineIndexes(
   lines: string[]
 ): Set<number> {
   const excluded = new Set<number>();
 
   for (let i = 0; i < lines.length; i++) {
-    if (!isQrInstruction(lines[i])) {
-      continue;
-    }
-
-    const start = Math.max(
-      0,
-      i - QR_CONTEXT_LINES
-    );
-
-    const end = Math.min(
-      lines.length - 1,
-      i + QR_CONTEXT_LINES
-    );
-
-    for (let j = start; j <= end; j++) {
-      excluded.add(j);
+    if (isQrInstruction(lines[i])) {
+      // Exclude only the actual instruction line.
+      // Preserve all surrounding lines for title detection.
+      excluded.add(i);
     }
   }
 
@@ -383,13 +360,12 @@ function identifyTitleType(
     };
   }
 
-  // Generic "Prospectus" is deliberately not classified.
-  // It can occur in references, contents, or explanatory text.
+  // Generic "Prospectus" is deliberately ignored.
 
   return null;
 }
 
-function classifyDocumentV5(firstPageText: string): {
+function classifyDocumentV6(firstPageText: string): {
   document_type: DocumentType;
   underlying_document_type: UnderlyingDocumentType;
   classification_status: "ambiguous" | "unverified";
@@ -404,7 +380,8 @@ function classifyDocumentV5(firstPageText: string): {
     .filter(Boolean)
     .slice(0, MAX_TITLE_LINES);
 
-  const qrExcluded = getQrExcludedLineIndexes(lines);
+  const qrInstructionLines =
+    getQrInstructionLineIndexes(lines);
 
   const found = new Map<
     string,
@@ -417,19 +394,18 @@ function classifyDocumentV5(firstPageText: string): {
   >();
 
   for (let i = 0; i < lines.length; i++) {
-    if (qrExcluded.has(i)) {
+    if (qrInstructionLines.has(i)) {
       continue;
     }
 
     const current = lines[i];
-
     const candidates = [current];
 
     if (i + 1 < lines.length) {
       const next = lines[i + 1];
 
       if (
-        !qrExcluded.has(i + 1) &&
+        !qrInstructionLines.has(i + 1) &&
         current.length < 100 &&
         next.length < 100
       ) {
@@ -459,7 +435,7 @@ function classifyDocumentV5(firstPageText: string): {
       underlying_document_type: null,
       classification_status: "unverified",
       classification_note:
-        "No reliable exact document heading was identified outside QR instruction context. Generic Prospectus text is ignored. Manual review required.",
+        "No reliable exact document heading was identified. Explicit QR instruction lines were ignored, but surrounding lines were preserved for title detection. Generic Prospectus text is ignored. Manual review required.",
       classification_signals: [],
       title_candidates: [],
       title_evidence_lines: [],
@@ -472,7 +448,7 @@ function classifyDocumentV5(firstPageText: string): {
       underlying_document_type: null,
       classification_status: "ambiguous",
       classification_note:
-        "Multiple different document title candidates were found outside QR instruction context. Manual review required.",
+        "Multiple different document title candidates were found. Manual review required.",
       classification_signals: matches.map(
         (item) => item.signal
       ),
@@ -492,7 +468,7 @@ function classifyDocumentV5(firstPageText: string): {
     underlying_document_type: match.underlying,
     classification_status: "unverified",
     classification_note:
-      "A possible exact document heading was found outside QR instruction context. It is only a candidate and is not officially verified.",
+      "A possible exact document heading was found. It is only a candidate and is not officially verified. Manual review required.",
     classification_signals: [match.signal],
     title_candidates: [match.type || "unknown"],
     title_evidence_lines: [match.evidence],
@@ -669,7 +645,7 @@ async function auditEvidence(
       pdfText
     );
 
-    const classification = classifyDocumentV5(
+    const classification = classifyDocumentV6(
       firstPageText
     );
 
@@ -709,7 +685,7 @@ async function auditEvidence(
         classification.title_evidence_lines,
 
       title_search_method:
-        "first_page_exact_line_adjacent_line_qr_context_scan_v5",
+        "first_page_exact_line_adjacent_line_qr_instruction_line_exclusion_v6",
 
       first_page_extraction: firstPageText.trim()
         ? "available"
@@ -866,7 +842,7 @@ export async function GET(request: NextRequest) {
     return jsonResponse({
       success: true,
 
-      mode: "STRICT_READ_ONLY_DRY_RUN_V5",
+      mode: "STRICT_READ_ONLY_DRY_RUN_V6",
 
       database_writes: false,
       database_updates: 0,
@@ -900,7 +876,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error(
-      "SEBI strict evidence dry run V5 failed:",
+      "SEBI strict evidence dry run V6 failed:",
       error
     );
 

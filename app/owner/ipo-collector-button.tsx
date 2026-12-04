@@ -29,6 +29,8 @@ type VerificationResult = {
   issuerMatched?: number;
   classificationsUpdated?: number;
   failed?: number;
+  skipped?: number;
+  recoveringStaleRecord?: boolean;
   moreBatchesMayRemain?: boolean;
   message?: string;
   results?: Array<{
@@ -56,14 +58,67 @@ function Metric({
   );
 }
 
+async function readApiResponse<T>(
+  response: Response
+): Promise<T> {
+  const text = await response.text();
+
+  let data: T;
+
+  try {
+    data = JSON.parse(text) as T;
+  } catch {
+    if (response.status === 504) {
+      throw new Error(
+        "Server timeout (504). Vercel logs check karein. Record processing mein reh sakta hai."
+      );
+    }
+
+    if (response.status === 502) {
+      throw new Error(
+        "Server processing failed (502). Vercel logs check karein."
+      );
+    }
+
+    throw new Error(
+      `Invalid server response (${response.status}). Response JSON format mein nahi hai.`
+    );
+  }
+
+  if (!response.ok) {
+    const errorData = data as { error?: string };
+
+    throw new Error(
+      errorData.error || `Request failed with status ${response.status}.`
+    );
+  }
+
+  return data;
+}
+
+function getNetworkError(error: unknown): string {
+  if (error instanceof TypeError) {
+    return "Network error / Failed to fetch. Internet connection aur Vercel deployment check karein.";
+  }
+
+  return error instanceof Error
+    ? error.message
+    : "Unknown error occurred.";
+}
+
 export default function IpoCollectorButton() {
   const [collecting, setCollecting] = useState(false);
   const [verifying, setVerifying] = useState(false);
-  const [collection, setCollection] = useState<CollectionResult | null>(null);
+
+  const [collection, setCollection] =
+    useState<CollectionResult | null>(null);
+
   const [verification, setVerification] =
     useState<VerificationResult | null>(null);
 
   async function runCollection() {
+    if (collecting || verifying) return;
+
     setCollecting(true);
     setCollection(null);
 
@@ -71,11 +126,13 @@ export default function IpoCollectorButton() {
       const response = await fetch("/api/automation/ipo-collect", {
         method: "POST",
         credentials: "same-origin",
+        cache: "no-store",
       });
 
-      const data = (await response.json()) as CollectionResult;
+      const data =
+        await readApiResponse<CollectionResult>(response);
 
-      if (!response.ok || !data.success) {
+      if (!data.success) {
         throw new Error(data.error || "SEBI collection failed.");
       }
 
@@ -83,7 +140,7 @@ export default function IpoCollectorButton() {
     } catch (error) {
       setCollection({
         success: false,
-        error: error instanceof Error ? error.message : "Collection failed.",
+        error: getNetworkError(error),
       });
     } finally {
       setCollecting(false);
@@ -91,29 +148,35 @@ export default function IpoCollectorButton() {
   }
 
   async function runPdfVerification() {
+    if (collecting || verifying) return;
+
     setVerifying(true);
     setVerification(null);
 
     try {
-      const response = await fetch("/api/automation/sebi-pdf-verify", {
-        method: "POST",
-        credentials: "same-origin",
-      });
+      const response = await fetch(
+        "/api/automation/sebi-pdf-verify",
+        {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+        }
+      );
 
-      const data = (await response.json()) as VerificationResult;
+      const data =
+        await readApiResponse<VerificationResult>(response);
 
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || "PDF verification failed.");
+      if (!data.success) {
+        throw new Error(
+          data.error || "PDF verification failed."
+        );
       }
 
       setVerification(data);
     } catch (error) {
       setVerification({
         success: false,
-        error:
-          error instanceof Error
-            ? error.message
-            : "PDF verification failed.",
+        error: getNetworkError(error),
       });
     } finally {
       setVerifying(false);
@@ -131,8 +194,9 @@ export default function IpoCollectorButton() {
       </h2>
 
       <p className="mt-2 text-sm text-slate-400">
-        Official SEBI filing records are collected first. PDF verification
-        runs separately in small batches to reduce timeout risk.
+        Official SEBI filing records are collected first.
+        PDF verification runs separately in small batches
+        to reduce timeout risk.
       </p>
 
       <div className="mt-5 flex flex-col gap-3 sm:flex-row">
@@ -140,18 +204,24 @@ export default function IpoCollectorButton() {
           type="button"
           onClick={runCollection}
           disabled={collecting || verifying}
-          className="rounded-lg bg-emerald-500 px-5 py-3 text-sm font-bold text-slate-950 disabled:opacity-50"
+          className="rounded-lg bg-emerald-500 px-5 py-3 text-sm font-bold text-slate-950 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {collecting ? "Collecting SEBI Data..." : "Run SEBI Collection"}
+          {collecting
+            ? "Collecting SEBI Data..."
+            : "Run SEBI Collection"}
         </button>
 
         <button
           type="button"
           onClick={runPdfVerification}
           disabled={collecting || verifying}
-          className="rounded-lg bg-blue-500 px-5 py-3 text-sm font-bold text-white disabled:opacity-50"
+          className="rounded-lg bg-blue-500 px-5 py-3 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {verifying ? "Verifying PDFs..." : "Run PDF Verification"}
+          {verifying
+            ? "Verifying PDF..."
+            : verification?.moreBatchesMayRemain
+              ? "Run Next PDF Batch"
+              : "Run PDF Verification"}
         </button>
       </div>
 
@@ -162,18 +232,51 @@ export default function IpoCollectorButton() {
           </h3>
 
           {collection.error ? (
-            <p className="mt-3 text-sm text-red-400">{collection.error}</p>
+            <p className="mt-3 break-words text-sm text-red-400">
+              {collection.error}
+            </p>
           ) : (
             <>
               <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <Metric label="Detected" value={collection.collection?.detected ?? 0} />
-                <Metric label="Processed" value={collection.collection?.processed ?? 0} />
-                <Metric label="Inserted" value={collection.collection?.inserted ?? 0} />
-                <Metric label="Duplicates" value={collection.collection?.duplicates ?? 0} />
-                <Metric label="Evidence Inserted" value={collection.collection?.evidenceInserted ?? 0} />
-                <Metric label="Evidence Duplicates" value={collection.collection?.evidenceDuplicates ?? 0} />
-                <Metric label="Queue Errors" value={collection.collection?.queueErrors ?? 0} />
-                <Metric label="Remaining in Listing" value={collection.collection?.remainingInListing ?? 0} />
+                <Metric
+                  label="Detected"
+                  value={collection.collection?.detected ?? 0}
+                />
+
+                <Metric
+                  label="Processed"
+                  value={collection.collection?.processed ?? 0}
+                />
+
+                <Metric
+                  label="Inserted"
+                  value={collection.collection?.inserted ?? 0}
+                />
+
+                <Metric
+                  label="Duplicates"
+                  value={collection.collection?.duplicates ?? 0}
+                />
+
+                <Metric
+                  label="Evidence Inserted"
+                  value={collection.collection?.evidenceInserted ?? 0}
+                />
+
+                <Metric
+                  label="Evidence Duplicates"
+                  value={collection.collection?.evidenceDuplicates ?? 0}
+                />
+
+                <Metric
+                  label="Queue Errors"
+                  value={collection.collection?.queueErrors ?? 0}
+                />
+
+                <Metric
+                  label="Remaining in Listing"
+                  value={collection.collection?.remainingInListing ?? 0}
+                />
               </div>
 
               {collection.collection?.message && (
@@ -183,7 +286,8 @@ export default function IpoCollectorButton() {
               )}
 
               <p className="mt-3 text-xs text-amber-400">
-                PDF verification abhi run nahi hui. Agla step PDF Verification button hai.
+                Collection complete. PDF verification ke liye
+                alag button use karein.
               </p>
             </>
           )}
@@ -197,18 +301,57 @@ export default function IpoCollectorButton() {
           </h3>
 
           {verification.error ? (
-            <p className="mt-3 text-sm text-red-400">
+            <p className="mt-3 break-words text-sm text-red-400">
               {verification.error}
             </p>
           ) : (
             <>
+              <p className="mt-2 text-xs text-slate-400">
+                Status: {verification.status ?? "Unknown"}
+              </p>
+
+              {verification.recoveringStaleRecord && (
+                <p className="mt-2 text-xs text-amber-400">
+                  Previously interrupted processing record
+                  recovered.
+                </p>
+              )}
+
               <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <Metric label="Selected" value={verification.selected ?? 0} />
-                <Metric label="Processed" value={verification.processed ?? 0} />
-                <Metric label="PDF Found" value={verification.pdfFound ?? 0} />
-                <Metric label="Issuer Matched" value={verification.issuerMatched ?? 0} />
-                <Metric label="Evidence Updated" value={verification.classificationsUpdated ?? 0} />
-                <Metric label="Failed" value={verification.failed ?? 0} />
+                <Metric
+                  label="Selected"
+                  value={verification.selected ?? 0}
+                />
+
+                <Metric
+                  label="Processed"
+                  value={verification.processed ?? 0}
+                />
+
+                <Metric
+                  label="PDF Found"
+                  value={verification.pdfFound ?? 0}
+                />
+
+                <Metric
+                  label="Issuer Matched"
+                  value={verification.issuerMatched ?? 0}
+                />
+
+                <Metric
+                  label="Evidence Updated"
+                  value={verification.classificationsUpdated ?? 0}
+                />
+
+                <Metric
+                  label="Failed"
+                  value={verification.failed ?? 0}
+                />
+
+                <Metric
+                  label="Skipped"
+                  value={verification.skipped ?? 0}
+                />
               </div>
 
               {verification.message && (
@@ -227,14 +370,20 @@ export default function IpoCollectorButton() {
                       <p className="font-semibold text-slate-100">
                         {item.company}
                       </p>
+
                       <p className="mt-1 text-xs text-slate-400">
                         Status: {item.status}
                       </p>
+
                       <p className="text-xs text-slate-400">
                         PDF: {item.pdfFound ? "Found" : "Not found"}
                         {" · "}
-                        Issuer: {item.issuerMatched ? "Matched" : "Not matched"}
+                        Issuer:{" "}
+                        {item.issuerMatched
+                          ? "Matched"
+                          : "Not matched"}
                       </p>
+
                       <p className="text-xs text-slate-400">
                         Document: {item.documentType ?? "Unclassified"}
                         {" · "}
@@ -246,9 +395,18 @@ export default function IpoCollectorButton() {
               ) : null}
 
               {verification.moreBatchesMayRemain && (
-                <p className="mt-4 text-sm text-amber-400">
-                  Aur pending records ho sakte hain. Agla batch chalane ke liye
-                  PDF Verification button dobara click karo.
+                <div className="mt-4 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
+                  <p className="text-sm text-amber-400">
+                    Aur pending records ho sakte hain.
+                    Agla batch chalane ke liye PDF Verification
+                    button dobara click karein.
+                  </p>
+                </div>
+              )}
+
+              {verification.status === "nothing_pending" && (
+                <p className="mt-4 text-sm text-emerald-400">
+                  Koi pending PDF verification record nahi mila.
                 </p>
               )}
             </>
@@ -257,11 +415,15 @@ export default function IpoCollectorButton() {
       )}
 
       <div className="mt-5 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
-        <p className="font-semibold text-amber-400">Automation Safety</p>
+        <p className="font-semibold text-amber-400">
+          Automation Safety
+        </p>
+
         <p className="mt-2 text-xs text-slate-300">
-          PDF classification is automated, but it is not a complete legal
-          verification. Automatic candidate linking and IPO publication
-          remain disabled. All collected records remain pending review.
+          PDF classification is automated, but it is not a
+          complete legal verification. Automatic candidate
+          linking and IPO publication remain disabled.
+          All collected records remain pending review.
         </p>
       </div>
     </section>

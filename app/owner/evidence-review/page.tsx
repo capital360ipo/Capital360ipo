@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
@@ -24,6 +25,10 @@ type EvidenceRecord = {
   created_at: string;
 };
 
+type EvidenceDetail = EvidenceRecord & {
+  metadata: Record<string, unknown> | null;
+};
+
 type ApiResponse = {
   success: boolean;
   mode: string;
@@ -34,6 +39,16 @@ type ApiResponse = {
   total_pages: number;
   returned_records: number;
   records: EvidenceRecord[];
+  error?: string;
+};
+
+type DetailApiResponse = {
+  success: boolean;
+  mode: string;
+  database_writes: boolean;
+  record: EvidenceDetail;
+  related_evidence: EvidenceDetail[];
+  related_count: number;
   error?: string;
 };
 
@@ -103,6 +118,23 @@ function FilterSelect({
   );
 }
 
+function DetailField({
+  label,
+  value,
+}: {
+  label: string;
+  value: string | null | undefined;
+}) {
+  return (
+    <div className="rounded-lg border bg-gray-50 p-3">
+      <p className="text-xs font-medium text-gray-500">{label}</p>
+      <p className="mt-1 break-all text-sm font-semibold text-gray-900">
+        {value || "Not available"}
+      </p>
+    </div>
+  );
+}
+
 export default function EvidenceReviewPage() {
   const [data, setData] = useState<ApiResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -116,6 +148,12 @@ export default function EvidenceReviewPage() {
   const [issuerStatus, setIssuerStatus] = useState("");
   const [validationStatus, setValidationStatus] = useState("");
   const [documentType, setDocumentType] = useState("");
+
+  // Detail view state
+  const [selectedEvidenceId, setSelectedEvidenceId] = useState("");
+  const [detail, setDetail] = useState<DetailApiResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState("");
 
   const fetchEvidence = useCallback(async () => {
     setLoading(true);
@@ -168,6 +206,45 @@ export default function EvidenceReviewPage() {
   useEffect(() => {
     fetchEvidence();
   }, [fetchEvidence]);
+
+  async function openDetails(id: string) {
+    setSelectedEvidenceId(id);
+    setDetail(null);
+    setDetailError("");
+    setDetailLoading(true);
+
+    try {
+      const response = await fetch(
+        `/api/automation/sebi-evidence-review/${id}`,
+        {
+          method: "GET",
+          cache: "no-store",
+          credentials: "same-origin",
+        }
+      );
+
+      const result: DetailApiResponse = await response.json();
+
+      if (!response.ok || !result.success) {
+        throw new Error(result.error || "Evidence details load nahi ho paye.");
+      }
+
+      setDetail(result);
+    } catch (err) {
+      setDetailError(
+        err instanceof Error ? err.message : "Something went wrong."
+      );
+    } finally {
+      setDetailLoading(false);
+    }
+  }
+
+  function closeDetails() {
+    setSelectedEvidenceId("");
+    setDetail(null);
+    setDetailError("");
+    setDetailLoading(false);
+  }
 
   function applySearch() {
     setPage(1);
@@ -228,8 +305,8 @@ export default function EvidenceReviewPage() {
             </p>
           </div>
           <p className="mt-1 text-xs text-green-800">
-            Is page par abhi koi verification, approval ya database update
-            action available nahi hai.
+            Is page par koi verification, approval ya database update action
+            available nahi hai. View Details sirf evidence read karta hai.
           </p>
         </div>
 
@@ -467,7 +544,14 @@ export default function EvidenceReviewPage() {
                     </div>
                   )}
 
-                  <div className="flex flex-wrap gap-3 border-t pt-3">
+                  <div className="flex flex-wrap items-center gap-4 border-t pt-3">
+                    <button
+                      onClick={() => openDetails(record.id)}
+                      className="rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800"
+                    >
+                      View Details
+                    </button>
+
                     <a
                       href={record.source_url}
                       target="_blank"
@@ -540,8 +624,240 @@ export default function EvidenceReviewPage() {
             <li>Is page se abhi database mein koi change nahi hota.</li>
           </ul>
         </section>
-
       </div>
+
+      {/* Evidence detail modal */}
+      {selectedEvidenceId && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-3 py-6 sm:p-6"
+          onClick={closeDetails}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="evidence-detail-title"
+            className="my-auto w-full max-w-4xl rounded-2xl bg-white shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b p-4 sm:p-5">
+              <div>
+                <p className="text-xs font-bold tracking-wider text-blue-700">
+                  CAPITAL360IPO / EVIDENCE DETAIL
+                </p>
+                <h2
+                  id="evidence-detail-title"
+                  className="mt-1 text-xl font-bold"
+                >
+                  Evidence Details
+                </h2>
+                <p className="mt-1 text-xs text-gray-500">
+                  Read-only record view
+                </p>
+              </div>
+
+              <button
+                onClick={closeDetails}
+                aria-label="Close details"
+                className="rounded-lg border px-3 py-2 text-sm font-semibold hover:bg-gray-100"
+              >
+                Close ✕
+              </button>
+            </div>
+
+            {detailLoading ? (
+              <div className="p-12 text-center text-sm text-gray-500">
+                Complete evidence details load ho rahe hain...
+              </div>
+            ) : detailError ? (
+              <div className="m-4 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+                <p className="font-bold">Detail load error</p>
+                <p className="mt-1">{detailError}</p>
+                <button
+                  onClick={() => openDetails(selectedEvidenceId)}
+                  className="mt-3 rounded-lg bg-red-700 px-4 py-2 font-semibold text-white"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : detail ? (
+              <div className="max-h-[75vh] space-y-5 overflow-y-auto p-4 sm:p-6">
+                <div>
+                  <h3 className="text-lg font-bold">
+                    {detail.record.issuer_name || "Issuer name unavailable"}
+                  </h3>
+                  <p className="mt-1 break-all text-xs text-gray-500">
+                    Evidence ID: {detail.record.id}
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-green-200 bg-green-50 p-3">
+                  <p className="text-sm font-bold text-green-800">
+                    Read-only detail response
+                  </p>
+                  <p className="mt-1 text-xs text-green-800">
+                    Database writes: {String(detail.database_writes)}. Is view
+                    se koi record update ya approve nahi hota.
+                  </p>
+                </div>
+
+                <div>
+                  <h3 className="mb-3 font-bold">Evidence Information</h3>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <DetailField label="Source Name" value={detail.record.source_name} />
+                    <DetailField label="Evidence Type" value={detail.record.evidence_type} />
+                    <DetailField label="Field Name" value={detail.record.field_name} />
+                    <DetailField label="Field Value" value={detail.record.field_value} />
+                    <DetailField label="Queue ID" value={detail.record.queue_id} />
+                    <DetailField label="Candidate ID" value={detail.record.candidate_id} />
+                    <DetailField label="Official Source" value={detail.record.is_official_source ? "Yes" : "No"} />
+                    <DetailField label="Validation Status" value={detail.record.validation_status} />
+                    <DetailField label="Observed At" value={detail.record.observed_at ? new Date(detail.record.observed_at).toLocaleString("en-IN") : null} />
+                    <DetailField label="Created At" value={new Date(detail.record.created_at).toLocaleString("en-IN")} />
+                  </div>
+                </div>
+
+                <div>
+                  <h3 className="mb-3 font-bold">Document & Issuer Classification</h3>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="rounded-lg border p-3">
+                      <p className="text-xs text-gray-500">Document Classification Status</p>
+                      <div className="mt-2">
+                        <Status value={detail.record.document_classification_status} />
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border p-3">
+                      <p className="text-xs text-gray-500">Issuer Identity Status</p>
+                      <div className="mt-2">
+                        <Status value={detail.record.issuer_identity_status} />
+                      </div>
+                    </div>
+
+                    <DetailField label="Document Type" value={detail.record.document_type} />
+                    <DetailField label="Underlying Document Type" value={detail.record.underlying_document_type} />
+                    <DetailField label="Detected IPO Type" value={detail.record.detected_ipo_type} />
+                  </div>
+                </div>
+
+                <div>
+                  <h3 className="mb-3 font-bold">Source Links</h3>
+                  <div className="space-y-2 break-all rounded-lg border p-3 text-sm">
+                    <div>
+                      <p className="text-xs text-gray-500">SEBI Source URL</p>
+                      <a
+                        href={detail.record.source_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-blue-700 hover:underline"
+                      >
+                        {detail.record.source_url} ↗
+                      </a>
+                    </div>
+
+                    {detail.record.classification_source_url && (
+                      <div className="border-t pt-2">
+                        <p className="text-xs text-gray-500">Classification Source URL</p>
+                        <a
+                          href={detail.record.classification_source_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-semibold text-blue-700 hover:underline"
+                        >
+                          {detail.record.classification_source_url} ↗
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <h3 className="mb-3 font-bold">Stored Metadata</h3>
+                  <pre className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg bg-gray-900 p-4 text-xs text-green-300">
+                    {detail.record.metadata
+                      ? JSON.stringify(detail.record.metadata, null, 2)
+                      : "No metadata available"}
+                  </pre>
+                </div>
+
+                <div>
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-bold">Related Evidence Records</h3>
+                    <span className="rounded-full bg-gray-100 px-3 py-1 text-xs font-semibold">
+                      {detail.related_count} record(s)
+                    </span>
+                  </div>
+
+                  {detail.related_evidence.length === 0 ? (
+                    <p className="rounded-lg bg-gray-50 p-4 text-sm text-gray-500">
+                      Is queue ID se koi related evidence record nahi mila.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {detail.related_evidence.map((related) => (
+                        <div
+                          key={related.id}
+                          className="rounded-lg border p-3"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <p className="font-semibold">
+                              {related.issuer_name || "Issuer unavailable"}
+                            </p>
+                            <Status value={related.validation_status} />
+                          </div>
+
+                          <p className="mt-1 text-xs text-gray-500">
+                            {related.evidence_type.replaceAll("_", " ")}
+                          </p>
+
+                          <p className="mt-2 break-all text-xs text-gray-600">
+                            {related.source_url}
+                          </p>
+
+                          <div className="mt-2 flex flex-wrap gap-3 text-xs">
+                            <span>
+                              Document: {related.document_type || "Not detected"}
+                            </span>
+                            <span>
+                              Issuer: {related.issuer_identity_status}
+                            </span>
+                          </div>
+
+                          <a
+                            href={related.source_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mt-2 inline-block text-xs font-semibold text-blue-700 hover:underline"
+                          >
+                            Open this source ↗
+                          </a>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                  <p className="font-bold">Review reminder</p>
+                  <p className="mt-1">
+                    SEBI listing title, PDF filename ya official source hone
+                    se document classification automatically verified nahi
+                    hoti. Verification status abhi database mein unchanged hai.
+                  </p>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="flex justify-end border-t p-4">
+              <button
+                onClick={closeDetails}
+                className="rounded-lg border px-5 py-2 text-sm font-semibold hover:bg-gray-100"
+              >
+                Close Details
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </main>
   );
 }

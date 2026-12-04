@@ -1,3 +1,4 @@
+
 import "server-only";
 
 import { createHash } from "crypto";
@@ -15,8 +16,8 @@ const MAX_TEXT_SIZE = 2_000_000;
 const BATCH_SIZE = 5;
 
 const FIRST_PAGE_MAX_TEXT = 8000;
-const TITLE_TEXT_SIZE = 2500;
 const FIRST_PAGE_PREVIEW_SIZE = 1200;
+const MAX_TITLE_LINES = 80;
 
 const SEBI_HOSTS = new Set([
   "www.sebi.gov.in",
@@ -39,7 +40,6 @@ type DocumentType =
   | "rhp"
   | "prospectus"
   | "addendum"
-  | "other"
   | null;
 
 type UnderlyingDocumentType =
@@ -47,7 +47,6 @@ type UnderlyingDocumentType =
   | "udrhp_i"
   | "rhp"
   | "prospectus"
-  | "other"
   | null;
 
 type AuditResult = {
@@ -70,6 +69,10 @@ type AuditResult = {
 
   classification_note?: string;
   classification_signals?: string[];
+
+  title_candidates?: string[];
+  title_evidence_lines?: string[];
+  title_search_method?: string;
 
   first_page_extraction?: "available" | "unavailable";
   first_page_text_preview?: string | null;
@@ -219,9 +222,7 @@ async function downloadPdf(url: string): Promise<Buffer> {
     while (true) {
       const { done, value } = await reader.read();
 
-      if (done) {
-        break;
-      }
+      if (done) break;
 
       totalSize += value.length;
 
@@ -249,181 +250,220 @@ async function downloadPdf(url: string): Promise<Buffer> {
 }
 
 /**
- * Phrase detection only.
- * It never establishes official verification.
+ * V4 title extraction:
+ * - Checks individual first-page lines.
+ * - Ignores QR-code instructions.
+ * - Does not treat references in body text as document titles.
+ * - Never establishes official verification.
  */
-function detectUnderlyingDocument(
-  text: string
+
+function isQrInstruction(line: string): boolean {
+  const normalized = normalizeText(line);
+
+  return (
+    normalized.includes("qr code") ||
+    normalized.includes("scan this") ||
+    normalized.includes("scan to view") ||
+    normalized.includes("please scan") ||
+    normalized.includes("to view the updated")
+  );
+}
+
+function identifyTitleType(
+  line: string
 ): {
-  candidate: UnderlyingDocumentType;
-  signals: string[];
-  ambiguous: boolean;
-} {
-  const signals: string[] = [];
-  const candidates = new Set<UnderlyingDocumentType>();
+  type: DocumentType;
+  underlying: UnderlyingDocumentType;
+  signal: string;
+} | null {
+  const value = normalizeText(line);
 
-  const patterns: Array<{
-    type: UnderlyingDocumentType;
-    pattern: RegExp;
-    signal: string;
-  }> = [
-    {
-      type: "udrhp_i",
-      pattern:
-        /\bupdated\s+draft\s+red\s+herring\s+prospectus\s*[-–]?\s*i\b|\budrhp\s*[-–]?\s*i\b/i,
-      signal: "underlying_udrhp_i_phrase",
-    },
-    {
-      type: "drhp",
-      pattern:
-        /\bdraft\s+red\s+herring\s+prospectus\b|\bdrhp\b/i,
-      signal: "underlying_drhp_phrase",
-    },
-    {
-      type: "rhp",
-      pattern:
-        /\bred\s+herring\s+prospectus\b|\brhp\b/i,
-      signal: "underlying_rhp_phrase",
-    },
-  ];
-
-  for (const item of patterns) {
-    if (item.pattern.test(text)) {
-      candidates.add(item.type);
-      signals.push(item.signal);
-    }
+  if (!value || value.length > 150) {
+    return null;
   }
 
-  if (candidates.size > 1) {
+  if (
+    /^addendum to (the )?draft red herring prospectus$/.test(value) ||
+    /^addendum to (the )?drhp$/.test(value)
+  ) {
     return {
-      candidate: null,
-      signals,
-      ambiguous: true,
+      type: "addendum",
+      underlying: "drhp",
+      signal: "addendum_to_drhp_title",
     };
   }
 
-  return {
-    candidate:
-      candidates.size === 1
-        ? [...candidates][0]
-        : null,
-    signals,
-    ambiguous: false,
-  };
+  if (
+    /^addendum to (the )?red herring prospectus$/.test(value) ||
+    /^addendum to (the )?rhp$/.test(value)
+  ) {
+    return {
+      type: "addendum",
+      underlying: "rhp",
+      signal: "addendum_to_rhp_title",
+    };
+  }
+
+  if (
+    /^draft abridged prospectus(?: dated .*)?$/.test(value)
+  ) {
+    return {
+      type: "draft_abridged_prospectus",
+      underlying: null,
+      signal: "exact_draft_abridged_prospectus_title",
+    };
+  }
+
+  if (
+    /^updated draft red herring prospectus i$/.test(value) ||
+    /^updated draft red herring prospectus$/.test(value)
+  ) {
+    return {
+      type: "udrhp_i",
+      underlying: null,
+      signal: "updated_draft_red_herring_title",
+    };
+  }
+
+  if (
+    /^draft red herring prospectus$/.test(value)
+  ) {
+    return {
+      type: "drhp",
+      underlying: null,
+      signal: "exact_drhp_title",
+    };
+  }
+
+  if (
+    /^red herring prospectus$/.test(value)
+  ) {
+    return {
+      type: "rhp",
+      underlying: null,
+      signal: "exact_rhp_title",
+    };
+  }
+
+  if (
+    /^prospectus(?: dated .*)?$/.test(value)
+  ) {
+    return {
+      type: "prospectus",
+      underlying: null,
+      signal: "exact_prospectus_title",
+    };
+  }
+
+  return null;
 }
 
-/**
- * V3:
- * Classification is based only on the first-page
- * title area, not the complete PDF.
- *
- * Phrase detection is not official verification.
- */
-function classifyDocument(titleText: string): {
+function classifyDocumentV4(firstPageText: string): {
   document_type: DocumentType;
   underlying_document_type: UnderlyingDocumentType;
   classification_status: "ambiguous" | "unverified";
-  classification_signals: string[];
   classification_note: string;
+  classification_signals: string[];
+  title_candidates: string[];
+  title_evidence_lines: string[];
 } {
-  const normalized = normalizeText(titleText);
-  const signals: string[] = [];
+  const lines = firstPageText
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .slice(0, MAX_TITLE_LINES);
 
-  const candidates = new Set<DocumentType>();
+  const found = new Map<
+    string,
+    {
+      type: DocumentType;
+      underlying: UnderlyingDocumentType;
+      signal: string;
+      evidence: string;
+    }
+  >();
 
-  const titlePatterns: Array<{
-    type: DocumentType;
-    pattern: RegExp;
-    signal: string;
-  }> = [
-    {
-      type: "draft_abridged_prospectus",
-      pattern:
-        /\bdraft\s+abridged\s+prospectus\b/i,
-      signal: "draft_abridged_prospectus_phrase",
-    },
-    {
-      type: "udrhp_i",
-      pattern:
-        /\bupdated\s+draft\s+red\s+herring\s+prospectus\s*[-–]?\s*i\b|\budrhp\s*[-–]?\s*i\b/i,
-      signal: "udrhp_i_phrase",
-    },
-    {
-      type: "drhp",
-      pattern:
-        /\bdraft\s+red\s+herring\s+prospectus\b|\bdrhp\b/i,
-      signal: "drhp_phrase",
-    },
-    {
-      type: "rhp",
-      pattern:
-        /\bred\s+herring\s+prospectus\b|\brhp\b/i,
-      signal: "rhp_phrase",
-    },
-  ];
+  for (let i = 0; i < lines.length; i++) {
+    const current = lines[i];
 
-  for (const item of titlePatterns) {
-    if (item.pattern.test(normalized)) {
-      candidates.add(item.type);
-      signals.push(item.signal);
+    if (isQrInstruction(current)) {
+      continue;
+    }
+
+    const candidates = [current];
+
+    // Some PDFs split a heading across two lines.
+    if (i + 1 < lines.length) {
+      const next = lines[i + 1];
+
+      if (
+        !isQrInstruction(next) &&
+        current.length < 100 &&
+        next.length < 100
+      ) {
+        candidates.push(`${current} ${next}`);
+      }
+    }
+
+    for (const candidateLine of candidates) {
+      const result = identifyTitleType(candidateLine);
+
+      if (!result) continue;
+
+      const key = result.type || "unknown";
+
+      found.set(key, {
+        ...result,
+        evidence: candidateLine,
+      });
     }
   }
 
-  const hasAddendum =
-    /\baddendum\b/i.test(normalized);
+  const matches = [...found.values()];
 
-  if (hasAddendum) {
-    signals.push("addendum_phrase");
+  if (matches.length === 0) {
+    return {
+      document_type: null,
+      underlying_document_type: null,
+      classification_status: "unverified",
+      classification_note:
+        "No exact document title was identified in the first-page line scan. Manual review required.",
+      classification_signals: [],
+      title_candidates: [],
+      title_evidence_lines: [],
+    };
   }
 
-  const underlying = detectUnderlyingDocument(
-    normalized
-  );
-
-  signals.push(...underlying.signals);
-
-  if (candidates.size > 1) {
+  if (matches.length > 1) {
     return {
       document_type: null,
       underlying_document_type: null,
       classification_status: "ambiguous",
-      classification_signals: signals,
       classification_note:
-        "Multiple document-type phrases detected in first-page title area. Manual review required.",
+        "Multiple different title candidates were found on the first page. Manual review required.",
+      classification_signals: matches.map(
+        (item) => item.signal
+      ),
+      title_candidates: matches.map(
+        (item) => item.type || "unknown"
+      ),
+      title_evidence_lines: matches.map(
+        (item) => item.evidence
+      ),
     };
   }
 
-  if (hasAddendum) {
-    return {
-      document_type: "addendum",
-      underlying_document_type: underlying.candidate,
-      classification_status: "ambiguous",
-      classification_signals: signals,
-      classification_note:
-        "Addendum phrase detected. Related filing and title require manual review.",
-    };
-  }
-
-  if (candidates.size === 0) {
-    return {
-      document_type: null,
-      underlying_document_type: underlying.candidate,
-      classification_status: "unverified",
-      classification_signals: signals,
-      classification_note:
-        "No sufficiently specific document title detected in first-page title area.",
-    };
-  }
-
-  const candidate = [...candidates][0];
+  const match = matches[0];
 
   return {
-    document_type: candidate,
-    underlying_document_type: underlying.candidate,
-    classification_status: "ambiguous",
-    classification_signals: signals,
+    document_type: match.type,
+    underlying_document_type: match.underlying,
+    classification_status: "unverified",
     classification_note:
-      "A document-type phrase was detected in the first-page title area. This is only a candidate, not official verification.",
+      "A possible document title was found by first-page line scanning. It is only a candidate and is not officially verified.",
+    classification_signals: [match.signal],
+    title_candidates: [match.type || "unknown"],
+    title_evidence_lines: [match.evidence],
   };
 }
 
@@ -432,11 +472,6 @@ function detectIpoType(firstPageText: string): {
   status: "candidate_only" | "conflict" | "not_explicit";
   signals: string[];
 } {
-  const text = firstPageText.slice(
-    0,
-    FIRST_PAGE_MAX_TEXT
-  );
-
   const signals: string[] = [];
 
   const smePatterns = [
@@ -452,21 +487,17 @@ function detectIpoType(firstPageText: string): {
   ];
 
   const hasSme = smePatterns.some((pattern) => {
-    const match = text.match(pattern);
+    const match = firstPageText.match(pattern);
 
-    if (match) {
-      signals.push(`SME:${match[0]}`);
-    }
+    if (match) signals.push(`SME:${match[0]}`);
 
     return Boolean(match);
   });
 
   const hasMainboard = mainboardPatterns.some((pattern) => {
-    const match = text.match(pattern);
+    const match = firstPageText.match(pattern);
 
-    if (match) {
-      signals.push(`Mainboard:${match[0]}`);
-    }
+    if (match) signals.push(`Mainboard:${match[0]}`);
 
     return Boolean(match);
   });
@@ -548,7 +579,6 @@ async function auditEvidence(
   try {
     const buffer = await downloadPdf(record.source_url);
 
-    // Parse complete PDF for issuer text matching.
     let fullParsed;
 
     try {
@@ -587,7 +617,6 @@ async function auditEvidence(
       };
     }
 
-    // Parse only page 1 separately.
     let firstPageText = "";
 
     try {
@@ -608,18 +637,10 @@ async function auditEvidence(
       pdfText
     );
 
-    // Only the first-page title area is used
-    // for document-type classification.
-    const titleText = firstPageText.slice(
-      0,
-      TITLE_TEXT_SIZE
+    const classification = classifyDocumentV4(
+      firstPageText
     );
 
-    const classification = classifyDocument(
-      titleText
-    );
-
-    // IPO type signals are also taken from page 1.
     const ipoType = detectIpoType(firstPageText);
 
     return {
@@ -648,6 +669,15 @@ async function auditEvidence(
 
       classification_signals:
         classification.classification_signals,
+
+      title_candidates:
+        classification.title_candidates,
+
+      title_evidence_lines:
+        classification.title_evidence_lines,
+
+      title_search_method:
+        "first_page_exact_line_and_adjacent_line_scan",
 
       first_page_extraction: firstPageText.trim()
         ? "available"
@@ -746,6 +776,7 @@ export async function GET(request: NextRequest) {
     }
 
     // READ-ONLY SELECT ONLY.
+    // No insert, update, delete, or RPC calls.
     const {
       data,
       error,
@@ -778,13 +809,11 @@ export async function GET(request: NextRequest) {
     const results: AuditResult[] = [];
 
     for (const record of records) {
-      results.push(
-        await auditEvidence(record)
-      );
+      results.push(await auditEvidence(record));
     }
 
     const issuerTextMatches = results.filter(
-      (item) => item.issuer_text_match === true
+      (item) => item.issuer_text_match
     ).length;
 
     const documentDetected = results.filter(
@@ -796,15 +825,15 @@ export async function GET(request: NextRequest) {
         item.first_page_extraction === "available"
     ).length;
 
-    const manualReviewRequired = results.filter(
+    const ambiguousTitles = results.filter(
       (item) =>
-        item.manual_review_required === true
+        item.document_classification_status === "ambiguous"
     ).length;
 
     return jsonResponse({
       success: true,
 
-      mode: "STRICT_READ_ONLY_DRY_RUN_V3",
+      mode: "STRICT_READ_ONLY_DRY_RUN_V4",
 
       database_writes: false,
       database_updates: 0,
@@ -824,8 +853,9 @@ export async function GET(request: NextRequest) {
 
       document_detected: documentDetected,
       document_officially_verified: 0,
+      ambiguous_title_results: ambiguousTitles,
 
-      manual_review_required: manualReviewRequired,
+      manual_review_required: results.length,
 
       next_offset:
         count !== null &&
@@ -837,7 +867,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error(
-      "SEBI strict evidence dry run V3 failed:",
+      "SEBI strict evidence dry run V4 failed:",
       error
     );
 

@@ -238,14 +238,19 @@ async function downloadPdf(url: string): Promise<Buffer> {
 }
 
 /**
- * V6:
- * Ignore only the explicit QR instruction line.
- * Do not exclude surrounding lines.
+ * V7 QR instruction handling:
  *
- * This allows a genuine document heading immediately
- * after a QR instruction to be examined.
+ * If a QR instruction starts inside parentheses,
+ * exclude the complete parenthetical block.
  *
- * This is still a candidate detector, not verification.
+ * This prevents continuation lines such as
+ * "Updated Draft Red Herring Prospectus-I"
+ * from being mistaken for an actual document heading.
+ *
+ * Lines after the closing parenthesis remain eligible
+ * for title detection.
+ *
+ * This is a candidate detector, not verification.
  */
 
 function isQrInstruction(line: string): boolean {
@@ -274,10 +279,45 @@ function getQrInstructionLineIndexes(
   const excluded = new Set<number>();
 
   for (let i = 0; i < lines.length; i++) {
-    if (isQrInstruction(lines[i])) {
-      // Exclude only the actual instruction line.
-      // Preserve all surrounding lines for title detection.
-      excluded.add(i);
+    if (!isQrInstruction(lines[i])) {
+      continue;
+    }
+
+    excluded.add(i);
+
+    // Count opening and closing parentheses
+    // on the QR instruction's starting line.
+    let balance =
+      (lines[i].match(/\(/g) || []).length -
+      (lines[i].match(/\)/g) || []).length;
+
+    // If no parenthetical block is open,
+    // only the instruction line is excluded.
+    if (balance <= 0) {
+      continue;
+    }
+
+    // Continue excluding lines until the
+    // parenthetical QR instruction is closed.
+    const maxContinuation = Math.min(
+      lines.length - 1,
+      i + 8
+    );
+
+    for (
+      let j = i + 1;
+      j <= maxContinuation;
+      j++
+    ) {
+      excluded.add(j);
+
+      balance +=
+        (lines[j].match(/\(/g) || []).length -
+        (lines[j].match(/\)/g) || []).length;
+
+      if (balance <= 0) {
+        break;
+      }
     }
   }
 
@@ -365,7 +405,7 @@ function identifyTitleType(
   return null;
 }
 
-function classifyDocumentV6(firstPageText: string): {
+function classifyDocumentV7(firstPageText: string): {
   document_type: DocumentType;
   underlying_document_type: UnderlyingDocumentType;
   classification_status: "ambiguous" | "unverified";
@@ -435,7 +475,7 @@ function classifyDocumentV6(firstPageText: string): {
       underlying_document_type: null,
       classification_status: "unverified",
       classification_note:
-        "No reliable exact document heading was identified. Explicit QR instruction lines were ignored, but surrounding lines were preserved for title detection. Generic Prospectus text is ignored. Manual review required.",
+        "No reliable exact document heading was identified. Complete parenthetical QR instruction blocks were excluded from title detection. Generic Prospectus text is ignored. Manual review required.",
       classification_signals: [],
       title_candidates: [],
       title_evidence_lines: [],
@@ -645,7 +685,7 @@ async function auditEvidence(
       pdfText
     );
 
-    const classification = classifyDocumentV6(
+    const classification = classifyDocumentV7(
       firstPageText
     );
 
@@ -685,7 +725,7 @@ async function auditEvidence(
         classification.title_evidence_lines,
 
       title_search_method:
-        "first_page_exact_line_adjacent_line_qr_instruction_line_exclusion_v6",
+        "first_page_exact_line_adjacent_line_complete_parenthetical_qr_exclusion_v7",
 
       first_page_extraction: firstPageText.trim()
         ? "available"
@@ -842,7 +882,7 @@ export async function GET(request: NextRequest) {
     return jsonResponse({
       success: true,
 
-      mode: "STRICT_READ_ONLY_DRY_RUN_V6",
+      mode: "STRICT_READ_ONLY_DRY_RUN_V7",
 
       database_writes: false,
       database_updates: 0,
@@ -876,7 +916,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     console.error(
-      "SEBI strict evidence dry run V6 failed:",
+      "SEBI strict evidence dry run V7 failed:",
       error
     );
 

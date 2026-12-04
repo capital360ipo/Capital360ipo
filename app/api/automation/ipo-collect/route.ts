@@ -1052,7 +1052,7 @@ async function collectIpos() {
         else evidenceDuplicates++;
 
         const updatedCount = await persistPdfClassification(
-          result.queue_id,
+          result.queue_id! 
           document
         );
 

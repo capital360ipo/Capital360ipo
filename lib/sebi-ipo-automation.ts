@@ -1,4 +1,3 @@
-
 import "server-only";
 
 import { createHash } from "crypto";
@@ -12,6 +11,13 @@ const SEBI_HOSTS = new Set(["www.sebi.gov.in", "sebi.gov.in"]);
 const MAX_PAGE_SIZE = 3 * 1024 * 1024;
 const MAX_PDF_SIZE = 15 * 1024 * 1024;
 const VERIFIER_VERSION = "capital360ipo_pdf_verifier_v2";
+
+// Previously generated automated evidence versions.
+// Only these known verifier versions are eligible for automated reclassification.
+const AUTOMATED_VERIFIER_VERSIONS = new Set([
+  "capital360ipo_pdf_verifier_v1",
+  "capital360ipo_pdf_verifier_v2",
+]);
 
 const SEBI_SAVE_CONCURRENCY = 8;
 const SEBI_COLLECTION_LIMIT = 50;
@@ -811,7 +817,10 @@ export async function verifySebiFiling(
 
 /**
  * Save verified PDF evidence.
- * Manual classifications are never overwritten.
+ *
+ * Automated records created by verifier v1 and v2 can be reclassified.
+ * Fully unverified records can also be processed.
+ * Manual or unrelated records are not overwritten.
  * IPO linking and publishing are not performed here.
  */
 export async function savePdfEvidence(
@@ -880,6 +889,7 @@ export async function savePdfEvidence(
     },
   };
 
+  // Save or reuse the evidence record through the existing RPC.
   const { error: rpcError } = await supabaseAdmin.rpc(
     "save_ipo_collection_record",
     {
@@ -892,6 +902,7 @@ export async function savePdfEvidence(
     throw new Error(rpcError.message);
   }
 
+  // Read only the PDF evidence attached to this queue item.
   const { data: rows, error } = await supabaseAdmin
     .from("ipo_source_evidence")
     .select(
@@ -920,18 +931,29 @@ export async function savePdfEvidence(
         ? metadata.document_url
         : row.source_url;
 
+    // Never update evidence belonging to another PDF.
     if (storedUrl !== result.pdfUrl) continue;
 
-    const ownResult =
-      metadata.classification_engine === VERIFIER_VERSION;
+    const engine =
+      typeof metadata.classification_engine === "string"
+        ? metadata.classification_engine
+        : null;
 
-    const unverified =
+    // Records made by our known automated verifier versions are eligible.
+    const isAutomatedRecord =
+      engine !== null &&
+      AUTOMATED_VERIFIER_VERSIONS.has(engine);
+
+    // Also allow records that have never been verified in any dimension.
+    const isCompletelyUnverified =
       row.validation_status === "unverified" &&
       row.document_classification_status === "unverified" &&
       row.issuer_identity_status === "unverified";
 
-    // Never overwrite manual or unrelated decisions.
-    if (!ownResult && !unverified) continue;
+    // Manual or unrelated evidence is protected.
+    if (!isAutomatedRecord && !isCompletelyUnverified) {
+      continue;
+    }
 
     const nextMetadata = {
       ...metadata,

@@ -23,6 +23,13 @@ export type DocumentType =
   | "addendum"
   | "other";
 
+export type UnderlyingDocumentType =
+  | "drhp"
+  | "udrhp_i"
+  | "rhp"
+  | "prospectus"
+  | "other";
+
 export type Filing = {
   companyName: string;
   title: string;
@@ -36,7 +43,7 @@ export type PdfResult = {
   pdfHash: string | null;
   ipoType: IpoType | null;
   documentType: DocumentType | null;
-  underlyingDocumentType: string | null;
+  underlyingDocumentType: UnderlyingDocumentType | null;
   documentClassificationStatus:
     | "unverified"
     | "verified"
@@ -67,9 +74,18 @@ function cleanText(value: string): string {
 
 function parseDate(value: string): string | null {
   const months: Record<string, string> = {
-    jan: "01", feb: "02", mar: "03", apr: "04",
-    may: "05", jun: "06", jul: "07", aug: "08",
-    sep: "09", oct: "10", nov: "11", dec: "12",
+    jan: "01",
+    feb: "02",
+    mar: "03",
+    apr: "04",
+    may: "05",
+    jun: "06",
+    jul: "07",
+    aug: "08",
+    sep: "09",
+    oct: "10",
+    nov: "11",
+    dec: "12",
   };
 
   const iso = value.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
@@ -252,8 +268,9 @@ async function saveRecord(
 }
 
 /**
- * Stage 1: SEBI listing records only.
- * PDF processing is deliberately excluded.
+ * STAGE 1
+ * Collect SEBI listing records only.
+ * PDF processing is handled separately.
  */
 export async function collectSebiListings() {
   const response = await fetch(SEBI_URL, {
@@ -297,7 +314,6 @@ export async function collectSebiListings() {
   let evidenceDuplicates = 0;
   let queueErrors = 0;
 
-  // Bound each invocation so the collector stays short.
   const batch = filings.slice(0, 50);
 
   for (const filing of batch) {
@@ -322,7 +338,6 @@ export async function collectSebiListings() {
         },
         content_hash: queueHash,
         review_status: "pending",
-        collected_at: collectedAt,
       };
 
       const evidencePayload = {
@@ -359,7 +374,6 @@ export async function collectSebiListings() {
       if (result.evidence_inserted) evidenceInserted++;
       else evidenceDuplicates++;
 
-      // Add a processing marker to existing duplicate rows too.
       const { data: existing, error: readError } = await supabaseAdmin
         .from("ipo_import_queue")
         .select("id, raw_payload")
@@ -392,6 +406,7 @@ export async function collectSebiListings() {
       }
     } catch (error) {
       queueErrors++;
+
       console.error(
         "SEBI filing save failed:",
         filing.companyName,
@@ -419,8 +434,16 @@ export async function collectSebiListings() {
 
 function normalizeIssuer(value: string): string {
   const ignored = new Set([
-    "limited", "ltd", "private", "pvt", "company", "co",
-    "incorporated", "inc", "corporation", "corp",
+    "limited",
+    "ltd",
+    "private",
+    "pvt",
+    "company",
+    "co",
+    "incorporated",
+    "inc",
+    "corporation",
+    "corp",
   ]);
 
   return value
@@ -445,7 +468,7 @@ function issuerMatches(company: string, pdfText: string): boolean {
 
 function classifyDocument(text: string): {
   type: DocumentType | null;
-  underlying: string | null;
+  underlying: UnderlyingDocumentType | null;
   status: "verified" | "ambiguous";
   signals: string[];
 } {
@@ -456,7 +479,10 @@ function classifyDocument(text: string): {
       type: "addendum",
       underlying: null,
       status: "ambiguous",
-      signals: ["ADDENDUM_FOUND", "UNDERLYING_DOCUMENT_NEEDS_REVIEW"],
+      signals: [
+        "ADDENDUM_FOUND",
+        "UNDERLYING_DOCUMENT_NEEDS_REVIEW",
+      ],
     };
   }
 
@@ -495,7 +521,9 @@ function classifyDocument(text: string): {
 
   if (
     /\bPROSPECTUS\b/.test(opening) &&
-    !/\b(?:DRAFT\s+RED\s+HERRING|UPDATED\s+DRAFT\s+RED\s+HERRING|RED\s+HERRING|DRAFT\s+ABRIDGED)\s+PROSPECTUS\b/.test(opening)
+    !/\b(?:DRAFT\s+RED\s+HERRING|UPDATED\s+DRAFT\s+RED\s+HERRING|RED\s+HERRING|DRAFT\s+ABRIDGED)\s+PROSPECTUS\b/.test(
+      opening
+    )
   ) {
     types.push("prospectus");
     signals.push("PROSPECTUS_HEADING_FOUND");
@@ -514,9 +542,20 @@ function classifyDocument(text: string): {
     };
   }
 
+  const detectedType = unique[0];
+
+  // Database constraint allows only these underlying document types.
+  // Draft abridged prospectus is not an allowed underlying type.
+  const underlying: UnderlyingDocumentType | null =
+    detectedType === "draft_abridged_prospectus"
+      ? null
+      : detectedType === "addendum"
+        ? null
+        : detectedType;
+
   return {
-    type: unique[0],
-    underlying: unique[0],
+    type: detectedType,
+    underlying,
     status: "verified",
     signals,
   };
@@ -540,22 +579,43 @@ function classifyIpoType(text: string): {
   const main = String.raw`(?:MAIN\s+BOARD|MAINBOARD)`;
 
   const hasSme =
-    new RegExp(String.raw`\b${action}\b.{0,180}\b${sme}\b.{0,120}\b${exchange}\b`).test(source) ||
-    new RegExp(String.raw`\b${action}\b.{0,180}\b${exchange}\b.{0,120}\b${sme}\b`).test(source) ||
-    new RegExp(String.raw`\b${action}\b.{0,180}\b(?:BSE\s+SME|NSE\s+EMERGE)\b`).test(source);
+    new RegExp(
+      String.raw`\b${action}\b.{0,180}\b${sme}\b.{0,120}\b${exchange}\b`
+    ).test(source) ||
+    new RegExp(
+      String.raw`\b${action}\b.{0,180}\b${exchange}\b.{0,120}\b${sme}\b`
+    ).test(source) ||
+    new RegExp(
+      String.raw`\b${action}\b.{0,180}\b(?:BSE\s+SME|NSE\s+EMERGE)\b`
+    ).test(source);
 
   const hasMain =
-    new RegExp(String.raw`\b${action}\b.{0,180}\b${main}\b.{0,120}\b${exchange}\b`).test(source) ||
-    new RegExp(String.raw`\b${action}\b.{0,180}\b${exchange}\b.{0,120}\b${main}\b`).test(source);
+    new RegExp(
+      String.raw`\b${action}\b.{0,180}\b${main}\b.{0,120}\b${exchange}\b`
+    ).test(source) ||
+    new RegExp(
+      String.raw`\b${action}\b.{0,180}\b${exchange}\b.{0,120}\b${main}\b`
+    ).test(source);
 
   if (hasSme && hasMain) {
-    return { type: null, signals: ["CONFLICTING_SME_MAINBOARD_SIGNALS"] };
+    return {
+      type: null,
+      signals: ["CONFLICTING_SME_MAINBOARD_SIGNALS"],
+    };
   }
 
-  if (hasSme) return { type: "SME", signals: ["SME_LISTING_SIGNAL"] };
-  if (hasMain) return { type: "Mainboard", signals: ["MAINBOARD_LISTING_SIGNAL"] };
+  if (hasSme) {
+    return { type: "SME", signals: ["SME_LISTING_SIGNAL"] };
+  }
 
-  return { type: null, signals: ["NO_EXPLICIT_IPO_TYPE_SIGNAL"] };
+  if (hasMain) {
+    return { type: "Mainboard", signals: ["MAINBOARD_LISTING_SIGNAL"] };
+  }
+
+  return {
+    type: null,
+    signals: ["NO_EXPLICIT_IPO_TYPE_SIGNAL"],
+  };
 }
 
 function emptyPdfResult(status: string): PdfResult {
@@ -575,7 +635,8 @@ function emptyPdfResult(status: string): PdfResult {
 }
 
 /**
- * Stage 2: one PDF maximum per filing.
+ * STAGE 2
+ * One PDF maximum per filing.
  * All external fetches have strict time limits.
  */
 export async function verifySebiFiling(
@@ -583,7 +644,19 @@ export async function verifySebiFiling(
   companyName: string
 ): Promise<PdfResult> {
   try {
-    const page = await fetch(filingUrl, {
+    let detailUrl: URL;
+
+    try {
+      detailUrl = new URL(filingUrl);
+    } catch {
+      return emptyPdfResult("invalid_filing_url");
+    }
+
+    if (!validDetailUrl(detailUrl)) {
+      return emptyPdfResult("invalid_filing_url");
+    }
+
+    const page = await fetch(detailUrl.href, {
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(8000),
@@ -594,7 +667,9 @@ export async function verifySebiFiling(
       },
     });
 
-    if (!page.ok) return emptyPdfResult(`detail_page_http_${page.status}`);
+    if (!page.ok) {
+      return emptyPdfResult(`detail_page_http_${page.status}`);
+    }
 
     const pageLength = Number(page.headers.get("content-length") || 0);
 
@@ -620,7 +695,7 @@ export async function verifySebiFiling(
       try {
         const candidate = new URL(
           link[1].replace(/&amp;/gi, "&"),
-          filingUrl
+          detailUrl.href
         );
 
         if (validPdfUrl(candidate)) {
@@ -632,7 +707,9 @@ export async function verifySebiFiling(
       }
     }
 
-    if (!pdfUrl) return emptyPdfResult("pdf_not_found");
+    if (!pdfUrl) {
+      return emptyPdfResult("pdf_not_found");
+    }
 
     const response = await fetch(pdfUrl, {
       cache: "no-store",
@@ -674,12 +751,15 @@ export async function verifySebiFiling(
         "SEBI PDF parser warning:",
         error instanceof Error ? error.message : "Unknown parser error"
       );
+
       return emptyPdfResult("pdf_parse_failed");
     }
 
     const text = parsed.text.slice(0, 2_000_000);
 
-    if (!text.trim()) return emptyPdfResult("pdf_text_empty");
+    if (!text.trim()) {
+      return emptyPdfResult("pdf_text_empty");
+    }
 
     if (!issuerMatches(companyName, text)) {
       return {
@@ -718,6 +798,11 @@ export async function verifySebiFiling(
   }
 }
 
+/**
+ * Save verified PDF evidence.
+ * Manual classifications are never overwritten.
+ * IPO linking and publishing are not performed here.
+ */
 export async function savePdfEvidence(
   queue: {
     id: string;
@@ -792,7 +877,9 @@ export async function savePdfEvidence(
     }
   );
 
-  if (rpcError) throw new Error(rpcError.message);
+  if (rpcError) {
+    throw new Error(rpcError.message);
+  }
 
   const { data: rows, error } = await supabaseAdmin
     .from("ipo_source_evidence")
@@ -800,9 +887,14 @@ export async function savePdfEvidence(
       "id, source_url, evidence_type, metadata, validation_status, document_classification_status, issuer_identity_status"
     )
     .eq("queue_id", queue.id)
-    .in("evidence_type", ["drhp_document", "drhp_document_ipo_type"]);
+    .in("evidence_type", [
+      "drhp_document",
+      "drhp_document_ipo_type",
+    ]);
 
-  if (error) throw new Error(error.message);
+  if (error) {
+    throw new Error(error.message);
+  }
 
   let updated = 0;
 
@@ -819,14 +911,15 @@ export async function savePdfEvidence(
 
     if (storedUrl !== result.pdfUrl) continue;
 
-    const ownResult = metadata.classification_engine === VERIFIER_VERSION;
+    const ownResult =
+      metadata.classification_engine === VERIFIER_VERSION;
 
     const unverified =
       row.validation_status === "unverified" &&
       row.document_classification_status === "unverified" &&
       row.issuer_identity_status === "unverified";
 
-    // Preserve manual or unrelated decisions.
+    // Never overwrite manual or unrelated decisions.
     if (!ownResult && !unverified) continue;
 
     const nextMetadata = {
@@ -839,7 +932,8 @@ export async function savePdfEvidence(
       pdf_sha256: result.pdfHash,
       issuer_match_verified: true,
       document_type_detected: result.documentType,
-      underlying_document_type_detected: result.underlyingDocumentType,
+      underlying_document_type_detected:
+        result.underlyingDocumentType,
     };
 
     const { error: updateError } = await supabaseAdmin
@@ -857,18 +951,25 @@ export async function savePdfEvidence(
       })
       .eq("id", row.id);
 
-    if (updateError) throw new Error(updateError.message);
+    if (updateError) {
+      throw new Error(updateError.message);
+    }
 
     updated++;
   }
 
+  // Update only an unreviewed queue record with no existing IPO type.
   if (result.ipoType && queue.review_status === "pending") {
-    await supabaseAdmin
+    const { error: queueUpdateError } = await supabaseAdmin
       .from("ipo_import_queue")
       .update({ ipo_type: result.ipoType })
       .eq("id", queue.id)
       .eq("review_status", "pending")
       .is("ipo_type", null);
+
+    if (queueUpdateError) {
+      throw new Error(queueUpdateError.message);
+    }
   }
 
   return updated;

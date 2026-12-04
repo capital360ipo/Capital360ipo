@@ -2,67 +2,43 @@
 
 import { useState } from "react";
 
-type SimilarityPair = {
-  first_company: string;
-  first_source: string;
-  second_company: string;
-  second_source: string;
-  similarity_score: number;
-  threshold_gap: number;
-  strong_match: boolean;
-  first_ipo_type: string | null;
-  second_ipo_type: string | null;
-  issue_type_status: "match" | "mismatch" | "missing";
-};
-
-type MatchingResult = {
-  processed?: number;
-  sourceCounts?: Record<string, number>;
-  totalPossiblePairs?: number;
-  sameSourcePairsExcluded?: number;
-  possibleCrossSourcePairs?: number;
-  crossSourcePairsConsidered?: number;
-  comparisons?: number;
-  typeMismatchPairs?: number;
-  typeMissingPairs?: number;
-  tokenOverlapPairs?: number;
-  noTokenOverlapPairs?: number;
-  candidatePairs?: number;
-  recordsWithCandidates?: number;
-  topSimilarityPairs?: SimilarityPair[];
-  topSimilarityLimit?: number;
-  strongMatchThreshold?: number;
-  verified?: number;
-  linked?: number;
-  published?: number;
-  readOnly?: boolean;
-  databaseWrites?: number;
-};
-
-type Result = {
+type CollectionResult = {
   success?: boolean;
   status?: string;
   error?: string;
   collection?: {
     detected?: number;
+    processed?: number;
     inserted?: number;
     duplicates?: number;
     evidenceInserted?: number;
     evidenceDuplicates?: number;
-
-    // PDF document diagnostics
-    documentFound?: number;
-    typeDetected?: number;
-    typeMissing?: number;
-    typeUpdated?: number;
-    documentErrors?: number;
+    queueErrors?: number;
+    remainingInListing?: number;
     message?: string;
   };
-  matching?: {
-    success?: boolean;
-    error?: string | null;
-    result?: MatchingResult | null;
-  };
+};
+
+type VerificationResult = {
+  success?: boolean;
+  status?: string;
+  error?: string;
+  selected?: number;
+  processed?: number;
+  pdfFound?: number;
+  issuerMatched?: number;
+  classificationsUpdated?: number;
+  failed?: number;
+  moreBatchesMayRemain?: boolean;
+  message?: string;
+  results?: Array<{
+    company: string;
+    status: string;
+    pdfFound: boolean;
+    issuerMatched: boolean;
+    documentType: string | null;
+    ipoType: string | null;
+  }>;
 };
 
 function Metric({
@@ -75,20 +51,21 @@ function Metric({
   return (
     <div className="rounded-lg border border-slate-800 bg-slate-900 p-3">
       <p className="text-xs text-slate-500">{label}</p>
-      <p className="mt-1 text-xl font-bold text-slate-100">
-        {value}
-      </p>
+      <p className="mt-1 text-xl font-bold text-slate-100">{value}</p>
     </div>
   );
 }
 
 export default function IpoCollectorButton() {
-  const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<Result | null>(null);
+  const [collecting, setCollecting] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [collection, setCollection] = useState<CollectionResult | null>(null);
+  const [verification, setVerification] =
+    useState<VerificationResult | null>(null);
 
   async function runCollection() {
-    setLoading(true);
-    setResult(null);
+    setCollecting(true);
+    setCollection(null);
 
     try {
       const response = await fetch("/api/automation/ipo-collect", {
@@ -96,27 +73,52 @@ export default function IpoCollectorButton() {
         credentials: "same-origin",
       });
 
-      const data: Result = await response.json();
+      const data = (await response.json()) as CollectionResult;
 
-      if (!response.ok) {
+      if (!response.ok || !data.success) {
         throw new Error(data.error || "SEBI collection failed.");
       }
 
-      setResult(data);
+      setCollection(data);
     } catch (error) {
-      setResult({
-        error:
-          error instanceof Error
-            ? error.message
-            : "Something went wrong.",
+      setCollection({
+        success: false,
+        error: error instanceof Error ? error.message : "Collection failed.",
       });
     } finally {
-      setLoading(false);
+      setCollecting(false);
     }
   }
 
-  const matching = result?.matching?.result;
-  const collection = result?.collection;
+  async function runPdfVerification() {
+    setVerifying(true);
+    setVerification(null);
+
+    try {
+      const response = await fetch("/api/automation/sebi-pdf-verify", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+
+      const data = (await response.json()) as VerificationResult;
+
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "PDF verification failed.");
+      }
+
+      setVerification(data);
+    } catch (error) {
+      setVerification({
+        success: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : "PDF verification failed.",
+      });
+    } finally {
+      setVerifying(false);
+    }
+  }
 
   return (
     <section className="mt-6 rounded-2xl border border-emerald-500/30 bg-slate-900 p-6">
@@ -124,242 +126,144 @@ export default function IpoCollectorButton() {
         SEBI AUTOMATION CONTROL
       </p>
 
-      <h2 className="mt-2 text-xl font-bold">
+      <h2 className="mt-2 text-xl font-bold text-white">
         SEBI IPO Data Collection
       </h2>
 
       <p className="mt-2 text-sm text-slate-400">
-        Collect official SEBI IPO filing records into the pending review
-        queue. Evidence remains unverified until review.
+        Official SEBI filing records are collected first. PDF verification
+        runs separately in small batches to reduce timeout risk.
       </p>
 
-      <button
-        type="button"
-        onClick={runCollection}
-        disabled={loading}
-        className="mt-5 rounded-lg bg-emerald-500 px-5 py-3 text-sm font-bold text-slate-950 disabled:opacity-50"
-      >
-        {loading ? "Collecting SEBI Data..." : "Run SEBI Collection"}
-      </button>
+      <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+        <button
+          type="button"
+          onClick={runCollection}
+          disabled={collecting || verifying}
+          className="rounded-lg bg-emerald-500 px-5 py-3 text-sm font-bold text-slate-950 disabled:opacity-50"
+        >
+          {collecting ? "Collecting SEBI Data..." : "Run SEBI Collection"}
+        </button>
 
-      {result && (
-        <div className="mt-5 rounded-xl border border-slate-700 bg-slate-950 p-4 text-sm">
-          {result.error ? (
-            <p className="text-red-400">{result.error}</p>
+        <button
+          type="button"
+          onClick={runPdfVerification}
+          disabled={collecting || verifying}
+          className="rounded-lg bg-blue-500 px-5 py-3 text-sm font-bold text-white disabled:opacity-50"
+        >
+          {verifying ? "Verifying PDFs..." : "Run PDF Verification"}
+        </button>
+      </div>
+
+      {collection && (
+        <div className="mt-5 rounded-xl border border-slate-700 bg-slate-950 p-4">
+          <h3 className="font-semibold text-emerald-400">
+            SEBI Collection Result
+          </h3>
+
+          {collection.error ? (
+            <p className="mt-3 text-sm text-red-400">{collection.error}</p>
           ) : (
             <>
-              <p className="font-semibold text-emerald-400">
-                {result.status === "partial_success"
-                  ? "Collection completed; matching needs attention"
-                  : "SEBI Collection Completed"}
-              </p>
-
-              <h3 className="mt-4 font-semibold">Collection Summary</h3>
-
               <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <Metric label="Detected" value={collection?.detected ?? 0} />
-                <Metric label="Inserted" value={collection?.inserted ?? 0} />
-                <Metric label="Duplicates" value={collection?.duplicates ?? 0} />
-                <Metric label="Evidence Inserted" value={collection?.evidenceInserted ?? 0} />
-                <Metric label="Evidence Duplicates" value={collection?.evidenceDuplicates ?? 0} />
+                <Metric label="Detected" value={collection.collection?.detected ?? 0} />
+                <Metric label="Processed" value={collection.collection?.processed ?? 0} />
+                <Metric label="Inserted" value={collection.collection?.inserted ?? 0} />
+                <Metric label="Duplicates" value={collection.collection?.duplicates ?? 0} />
+                <Metric label="Evidence Inserted" value={collection.collection?.evidenceInserted ?? 0} />
+                <Metric label="Evidence Duplicates" value={collection.collection?.evidenceDuplicates ?? 0} />
+                <Metric label="Queue Errors" value={collection.collection?.queueErrors ?? 0} />
+                <Metric label="Remaining in Listing" value={collection.collection?.remainingInListing ?? 0} />
               </div>
 
-              <div className="mt-5 border-t border-slate-700 pt-4">
-                <h3 className="font-semibold text-amber-400">
-                  PDF Document Diagnostics
-                </h3>
-
-                <p className="mt-1 text-xs text-slate-500">
-                  SEBI filing page se PDF detection aur IPO type extraction ka result.
+              {collection.collection?.message && (
+                <p className="mt-3 rounded-lg bg-slate-900 p-3 text-xs text-slate-300">
+                  {collection.collection.message}
                 </p>
+              )}
 
-                <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                  <Metric label="PDF Documents Found" value={collection?.documentFound ?? 0} />
-                  <Metric label="IPO Type Detected" value={collection?.typeDetected ?? 0} />
-                  <Metric label="IPO Type Missing" value={collection?.typeMissing ?? 0} />
-                  <Metric label="Queue Type Updated" value={collection?.typeUpdated ?? 0} />
-                  <Metric label="Document Errors" value={collection?.documentErrors ?? 0} />
-                </div>
-
-                {collection?.message && (
-                  <p className="mt-3 rounded-lg bg-slate-900 p-3 text-xs text-slate-300">
-                    {collection.message}
-                  </p>
-                )}
-              </div>
-
-              <div className="mt-5 border-t border-slate-700 pt-4">
-                <p className="font-semibold text-blue-400">
-                  IPO Matching Dry Run
-                </p>
-
-                {result.matching?.success && matching ? (
-                  <>
-                    <p className="mt-2 text-emerald-400">
-                      Read-only analysis completed
-                    </p>
-
-                    <h4 className="mt-4 font-semibold">Matching Overview</h4>
-
-                    <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                      <Metric label="Records Processed" value={matching.processed ?? 0} />
-                      <Metric label="Total Possible Pairs" value={matching.totalPossiblePairs ?? 0} />
-                      <Metric label="Same-source Excluded" value={matching.sameSourcePairsExcluded ?? 0} />
-                      <Metric label="Possible Cross-source Pairs" value={matching.possibleCrossSourcePairs ?? 0} />
-                      <Metric label="Cross-source Considered" value={matching.crossSourcePairsConsidered ?? 0} />
-                      <Metric label="Actual Comparisons" value={matching.comparisons ?? 0} />
-                    </div>
-
-                    <h4 className="mt-5 font-semibold">Matching Diagnostics</h4>
-
-                    <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                      <Metric label="Token Overlap" value={matching.tokenOverlapPairs ?? 0} />
-                      <Metric label="No Token Overlap" value={matching.noTokenOverlapPairs ?? 0} />
-                      <Metric label="Type Mismatches" value={matching.typeMismatchPairs ?? 0} />
-                      <Metric label="Type Missing" value={matching.typeMissingPairs ?? 0} />
-                      <Metric label="Potential Matches" value={matching.candidatePairs ?? 0} />
-                      <Metric label="Records with Candidates" value={matching.recordsWithCandidates ?? 0} />
-                    </div>
-
-                    {matching.sourceCounts && (
-                      <>
-                        <h4 className="mt-5 font-semibold">Source-wise Records</h4>
-                        <div className="mt-2 space-y-2">
-                          {Object.entries(matching.sourceCounts).map(
-                            ([source, count]) => (
-                              <div
-                                key={source}
-                                className="flex justify-between rounded-lg bg-slate-900 px-3 py-2"
-                              >
-                                <span>{source}</span>
-                                <span className="font-semibold">{count}</span>
-                              </div>
-                            )
-                          )}
-                        </div>
-                      </>
-                    )}
-
-                    <div className="mt-5 border-t border-slate-700 pt-4">
-                      <h4 className="font-semibold text-amber-400">
-                        Top Similarity Report
-                      </h4>
-
-                      <p className="mt-1 text-xs text-slate-500">
-                        Top {matching.topSimilarityLimit ?? 20} cross-source
-                        pairs · Strong match reference threshold:{" "}
-                        {matching.strongMatchThreshold ?? 90}%
-                      </p>
-
-                      {matching.topSimilarityPairs?.length ? (
-                        <div className="mt-3 space-y-3">
-                          {matching.topSimilarityPairs.map((pair, index) => (
-                            <div
-                              key={`${pair.first_source}-${pair.first_company}-${pair.second_source}-${pair.second_company}`}
-                              className="rounded-xl border border-slate-800 bg-slate-900 p-3"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <p className="font-semibold text-slate-200">
-                                  #{index + 1} Pair
-                                </p>
-                                <span className="text-lg font-bold text-emerald-400">
-                                  {pair.similarity_score.toFixed(2)}%
-                                </span>
-                              </div>
-
-                              <p className="mt-2 text-slate-200">
-                                {pair.first_company}
-                              </p>
-                              <p className="text-xs text-slate-500">
-                                Source: {pair.first_source}
-                                {" · "}
-                                IPO Type: {pair.first_ipo_type ?? "Missing"}
-                              </p>
-
-                              <p className="my-2 text-xs text-slate-500">
-                                compared with
-                              </p>
-
-                              <p className="text-slate-200">
-                                {pair.second_company}
-                              </p>
-                              <p className="text-xs text-slate-500">
-                                Source: {pair.second_source}
-                                {" · "}
-                                IPO Type: {pair.second_ipo_type ?? "Missing"}
-                              </p>
-
-                              <div className="mt-3 flex flex-wrap gap-2 text-xs">
-                                <span className="rounded bg-slate-800 px-2 py-1">
-                                  Threshold gap: {pair.threshold_gap.toFixed(2)}%
-                                </span>
-
-                                <span className="rounded bg-slate-800 px-2 py-1">
-                                  Type: {pair.issue_type_status}
-                                </span>
-
-                                <span className={`rounded px-2 py-1 ${
-                                  pair.strong_match
-                                    ? "bg-emerald-500/20 text-emerald-400"
-                                    : "bg-slate-800 text-slate-400"
-                                }`}>
-                                  {pair.strong_match
-                                    ? "Strong match"
-                                    : "Below strong-match rule"}
-                                </span>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <p className="mt-3 text-slate-400">
-                          No cross-source similarity pairs available.
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="mt-5 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3">
-                      <p className="font-semibold text-emerald-400">
-                        Safety Status
-                      </p>
-                      <p className="mt-2 text-slate-300">
-                        Read-only: {matching.readOnly === true ? "Yes" : "Not confirmed"}
-                      </p>
-                      <p className="text-slate-300">
-                        Database writes: {matching.databaseWrites ?? "Not reported"}
-                      </p>
-                      <p className="text-slate-300">
-                        Verified: {matching.verified ?? 0}
-                      </p>
-                      <p className="text-slate-300">
-                        Linked: {matching.linked ?? 0}
-                      </p>
-                      <p className="text-slate-300">
-                        Published: {matching.published ?? 0}
-                      </p>
-                    </div>
-                  </>
-                ) : (
-                  <p className="mt-2 text-amber-400">
-                    Matching failed:{" "}
-                    {result.matching?.error ??
-                      "No matching result returned."}
-                  </p>
-                )}
-              </div>
-
-              <p className="mt-4 text-xs text-slate-400">
-                Source: SEBI · Review: Pending · Evidence: Unverified
-              </p>
-
-              <p className="mt-2 text-xs text-slate-500">
-                Matching is read-only. No IPO is automatically verified,
-                approved, linked, or published.
+              <p className="mt-3 text-xs text-amber-400">
+                PDF verification abhi run nahi hui. Agla step PDF Verification button hai.
               </p>
             </>
           )}
         </div>
       )}
+
+      {verification && (
+        <div className="mt-5 rounded-xl border border-slate-700 bg-slate-950 p-4">
+          <h3 className="font-semibold text-blue-400">
+            PDF Verification Result
+          </h3>
+
+          {verification.error ? (
+            <p className="mt-3 text-sm text-red-400">
+              {verification.error}
+            </p>
+          ) : (
+            <>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+                <Metric label="Selected" value={verification.selected ?? 0} />
+                <Metric label="Processed" value={verification.processed ?? 0} />
+                <Metric label="PDF Found" value={verification.pdfFound ?? 0} />
+                <Metric label="Issuer Matched" value={verification.issuerMatched ?? 0} />
+                <Metric label="Evidence Updated" value={verification.classificationsUpdated ?? 0} />
+                <Metric label="Failed" value={verification.failed ?? 0} />
+              </div>
+
+              {verification.message && (
+                <p className="mt-3 rounded-lg bg-slate-900 p-3 text-xs text-slate-300">
+                  {verification.message}
+                </p>
+              )}
+
+              {verification.results?.length ? (
+                <div className="mt-4 space-y-3">
+                  {verification.results.map((item, index) => (
+                    <div
+                      key={`${item.company}-${index}`}
+                      className="rounded-lg border border-slate-800 bg-slate-900 p-3"
+                    >
+                      <p className="font-semibold text-slate-100">
+                        {item.company}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-400">
+                        Status: {item.status}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        PDF: {item.pdfFound ? "Found" : "Not found"}
+                        {" · "}
+                        Issuer: {item.issuerMatched ? "Matched" : "Not matched"}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        Document: {item.documentType ?? "Unclassified"}
+                        {" · "}
+                        IPO type: {item.ipoType ?? "Not detected"}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {verification.moreBatchesMayRemain && (
+                <p className="mt-4 text-sm text-amber-400">
+                  Aur pending records ho sakte hain. Agla batch chalane ke liye
+                  PDF Verification button dobara click karo.
+                </p>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      <div className="mt-5 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3">
+        <p className="font-semibold text-amber-400">Automation Safety</p>
+        <p className="mt-2 text-xs text-slate-300">
+          PDF classification is automated, but it is not a complete legal
+          verification. Automatic candidate linking and IPO publication
+          remain disabled. All collected records remain pending review.
+        </p>
+      </div>
     </section>
   );
 }

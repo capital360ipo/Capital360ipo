@@ -31,13 +31,7 @@ type LifecycleFiling = {
   queue_id: string;
 };
 
-type StatusFilter =
-  | "All"
-  | "Upcoming"
-  | "Open"
-  | "Past"
-  | "RHP Filed";
-
+type StatusFilter = "All" | "Upcoming" | "Open" | "Past";
 type TypeFilter = "All Types" | "Mainboard" | "SME";
 
 const TEST_IPO_ID = "1ea4a898-8628-4d30-b117-e5f8d198bea9";
@@ -128,8 +122,7 @@ function filterByType(
     return true;
   }
 
-  return normalizeIpoType(ipoType) ===
-    normalizeIpoType(type);
+  return normalizeIpoType(ipoType) === normalizeIpoType(type);
 }
 
 function isLifecycleStage(value: unknown): value is LifecycleStage {
@@ -200,9 +193,7 @@ function IPOCard({ ipo }: { ipo: IPO }) {
         </div>
 
         <span className="rounded-full bg-teal-50 px-3 py-1 text-xs font-bold text-teal-700 ring-1 ring-teal-100">
-          {category === "Other"
-            ? ipo.status || "IPO"
-            : category}
+          {category === "Other" ? ipo.status || "IPO" : category}
         </span>
       </div>
 
@@ -263,6 +254,12 @@ function LifecycleCard({
   const isRhp = filing.lifecycle_stage === "rhp_filed";
   const isUdrhp = filing.lifecycle_stage === "udrhp_filed";
 
+  const badgeText = isRhp
+    ? "RHP Filed – Dates Awaited"
+    : isUdrhp
+      ? "UDRHP-I Filed"
+      : "DRHP Filed";
+
   return (
     <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -285,7 +282,7 @@ function LifecycleCard({
                 : "bg-blue-50 text-blue-700"
           }`}
         >
-          {filing.status_label}
+          {badgeText}
         </span>
       </div>
 
@@ -300,12 +297,10 @@ function LifecycleCard({
 
         <p className="mt-2 text-xs leading-5 text-slate-500">
           {isRhp
-            ? filing.effective_date
-              ? "RHP filing verified. Check the official issue announcement for opening and closing dates."
-              : "RHP filing verified. Issue opening and closing dates are awaited."
+            ? "RHP filing recorded. IPO opening and closing dates are awaited. Applications are not open yet."
             : isUdrhp
-              ? "Updated Draft Red Herring Prospectus verified. This is not an open IPO."
-              : "Draft Red Herring Prospectus verified. IPO opening dates are not yet confirmed."}
+              ? "Updated Draft Red Herring Prospectus recorded. IPO opening is not confirmed."
+              : "Draft Red Herring Prospectus recorded. IPO opening dates are not yet confirmed."}
         </p>
       </div>
 
@@ -443,10 +438,6 @@ export default function IPOListPage() {
           return true;
         }
 
-        if (statusFilter === "RHP Filed") {
-          return false;
-        }
-
         return getCategory(ipo) === statusFilter;
       });
 
@@ -475,7 +466,7 @@ export default function IPOListPage() {
           ? drafts
           : [],
       rhp:
-        statusFilter === "All" || statusFilter === "RHP Filed"
+        statusFilter === "All" || statusFilter === "Open"
           ? rhp
           : [],
     };
@@ -487,6 +478,19 @@ export default function IPOListPage() {
     filtered.rhp.length;
 
   const isLoading = ipoLoading || lifecycleLoading;
+
+  const statusOptions: StatusFilter[] = [
+    "All",
+    "Upcoming",
+    "Open",
+    "Past",
+  ];
+
+  const typeOptions: TypeFilter[] = [
+    "All Types",
+    "Mainboard",
+    "SME",
+  ];
 
   return (
     <main className="min-h-screen bg-slate-50 text-slate-900">
@@ -523,15 +527,7 @@ export default function IPOListPage() {
           <h2 className="text-xl font-black">IPO Status</h2>
 
           <div className="mt-4 flex gap-2 overflow-x-auto pb-2">
-            {(
-              [
-                "All",
-                "Upcoming",
-                "Open",
-                "Past",
-                "RHP Filed",
-              ] as StatusFilter[]
-            ).map((item) => (
+            {statusOptions.map((item) => (
               <button
                 key={item}
                 type="button"
@@ -553,9 +549,7 @@ export default function IPOListPage() {
           <h2 className="text-xl font-black">IPO Type</h2>
 
           <div className="mt-4 flex gap-2 overflow-x-auto pb-2">
-            {(
-              ["All Types", "Mainboard", "SME"] as TypeFilter[]
-            ).map((item) => (
+            {typeOptions.map((item) => (
               <button
                 key={item}
                 type="button"
@@ -578,18 +572,16 @@ export default function IPOListPage() {
             <h2 className="text-2xl font-black">
               {statusFilter === "All"
                 ? "All IPOs"
-                : statusFilter === "RHP Filed"
-                  ? "RHP Filed IPOs"
-                  : `${statusFilter} IPOs`}
+                : `${statusFilter} IPOs`}
             </h2>
 
             <p className="mt-1 text-sm text-slate-500">
-              Published IPOs and official filing stages
+              Published IPOs and verified official filing stages
             </p>
           </div>
 
           <span className="rounded-full border border-teal-100 bg-teal-50 px-4 py-2 text-sm font-bold text-teal-700">
-            {total} Results
+            {isLoading ? "Loading..." : `${total} Results`}
           </span>
         </div>
 
@@ -619,8 +611,12 @@ export default function IPOListPage() {
                 ))}
               </div>
             )}
+          </>
+        )}
 
-            {!lifecycleLoading && filtered.drafts.length > 0 && (
+        {!lifecycleLoading && !lifecycleError && (
+          <>
+            {filtered.drafts.length > 0 && (
               <section className="mt-12">
                 <div className="mb-5 border-b border-slate-200 pb-4">
                   <h2 className="text-2xl font-black">
@@ -628,8 +624,8 @@ export default function IPOListPage() {
                   </h2>
 
                   <p className="mt-2 text-sm leading-6 text-slate-500">
-                    Verified draft filings. These are not open IPOs
-                    and opening dates are not confirmed.
+                    Verified draft filings. These companies are in the
+                    upcoming pipeline; IPO opening dates are not confirmed.
                   </p>
                 </div>
 
@@ -644,17 +640,17 @@ export default function IPOListPage() {
               </section>
             )}
 
-            {!lifecycleLoading && filtered.rhp.length > 0 && (
+            {filtered.rhp.length > 0 && (
               <section className="mt-12">
                 <div className="mb-5 border-b border-slate-200 pb-4">
                   <h2 className="text-2xl font-black">
-                    RHP Filed – Issue Dates Awaited
+                    Open IPOs – RHP Filed
                   </h2>
 
                   <p className="mt-2 text-sm leading-6 text-slate-500">
-                    Verified Red Herring Prospectus filings.
-                    RHP filing alone does not mean the IPO is open.
-                    Check the official issue announcement for dates.
+                    Companies with a verified RHP filing. These are shown
+                    in the Open section for tracking, but applications are
+                    not open until official issue dates are announced.
                   </p>
                 </div>
 
@@ -668,45 +664,45 @@ export default function IPOListPage() {
                 </div>
               </section>
             )}
-
-            {lifecycleLoading && (
-              <div className="mt-8 rounded-2xl border border-slate-200 bg-white py-10 text-center shadow-sm">
-                <p className="font-medium text-slate-500">
-                  Loading official filing stages...
-                </p>
-              </div>
-            )}
-
-            {!lifecycleLoading && lifecycleError && (
-              <div className="mt-8 rounded-2xl border border-amber-200 bg-amber-50 p-5 text-amber-800">
-                <h3 className="font-bold">
-                  Official filing stages are temporarily unavailable
-                </h3>
-                <p className="mt-2 text-sm">
-                  {lifecycleError}
-                </p>
-                <p className="mt-2 text-xs">
-                  Published IPO information is displayed independently.
-                </p>
-              </div>
-            )}
-
-            {!isLoading &&
-              !ipoError &&
-              !lifecycleError &&
-              total === 0 && (
-                <div className="mt-8 rounded-2xl border border-slate-200 bg-white p-12 text-center shadow-sm">
-                  <h3 className="text-lg font-bold text-slate-800">
-                    No IPO found
-                  </h3>
-
-                  <p className="mt-2 text-sm text-slate-500">
-                    Try another status, IPO type or company name.
-                  </p>
-                </div>
-              )}
           </>
         )}
+
+        {lifecycleLoading && (
+          <div className="mt-8 rounded-2xl border border-slate-200 bg-white py-10 text-center shadow-sm">
+            <p className="font-medium text-slate-500">
+              Loading official filing stages...
+            </p>
+          </div>
+        )}
+
+        {!lifecycleLoading && lifecycleError && (
+          <div className="mt-8 rounded-2xl border border-amber-200 bg-amber-50 p-5 text-amber-800">
+            <h3 className="font-bold">
+              Official filing stages are temporarily unavailable
+            </h3>
+
+            <p className="mt-2 text-sm">{lifecycleError}</p>
+
+            <p className="mt-2 text-xs">
+              Published IPO information is displayed independently.
+            </p>
+          </div>
+        )}
+
+        {!isLoading &&
+          !ipoError &&
+          !lifecycleError &&
+          total === 0 && (
+            <div className="mt-8 rounded-2xl border border-slate-200 bg-white p-12 text-center shadow-sm">
+              <h3 className="text-lg font-bold text-slate-800">
+                No IPO found
+              </h3>
+
+              <p className="mt-2 text-sm text-slate-500">
+                Try another status, IPO type or company name.
+              </p>
+            </div>
+          )}
 
         <footer className="mt-14 border-t border-slate-200 py-7 text-center text-xs leading-6 text-slate-500">
           © Capital360IPO. Informational purposes only. Verify IPO

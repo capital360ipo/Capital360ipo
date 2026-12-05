@@ -1,3 +1,4 @@
+
 import "server-only";
 
 import { createHash } from "crypto";
@@ -514,20 +515,6 @@ function extractCandidates(
   return [...found.values()];
 }
 
-/**
- * Document classification rules:
- *
- * 1. UDRHP-I + Draft Abridged Prospectus is a recognized
- *    parent-document / abridged-document relationship.
- * 2. Draft Abridged Prospectus + DRHP is also recognized
- *    when there is no UDRHP-I or RHP signal.
- * 3. In both recognized combinations, the primary document
- *    type is draft_abridged_prospectus.
- * 4. The underlying document type determines the lifecycle stage.
- * 5. Other conflicting document-type combinations remain ambiguous.
- * 6. A standalone Draft Abridged Prospectus does not create
- *    a lifecycle stage by itself.
- */
 function classifyDocument(text: string): {
   type: DocumentType | null;
   underlying: UnderlyingDocumentType | null;
@@ -566,23 +553,11 @@ function classifyDocument(text: string): {
 
   const signals: string[] = [];
 
-  if (hasUdrhp) {
-    signals.push("UDRHP_I_EXPLICIT_HEADING");
-  }
+  if (hasUdrhp) signals.push("UDRHP_I_EXPLICIT_HEADING");
+  if (hasAbridged) signals.push("DRAFT_ABRIDGED_PROSPECTUS_EXPLICIT_HEADING");
+  if (hasDrhp) signals.push("DRHP_EXPLICIT_HEADING");
+  if (hasRhp) signals.push("RHP_EXPLICIT_HEADING");
 
-  if (hasAbridged) {
-    signals.push("DRAFT_ABRIDGED_PROSPECTUS_EXPLICIT_HEADING");
-  }
-
-  if (hasDrhp) {
-    signals.push("DRHP_EXPLICIT_HEADING");
-  }
-
-  if (hasRhp) {
-    signals.push("RHP_EXPLICIT_HEADING");
-  }
-
-  // Recognized UDRHP-I + Draft Abridged Prospectus relationship.
   if (hasUdrhp && hasAbridged && !hasDrhp && !hasRhp) {
     return {
       type: "draft_abridged_prospectus",
@@ -597,8 +572,6 @@ function classifyDocument(text: string): {
     };
   }
 
-  // Recognized DRHP + Draft Abridged Prospectus relationship.
-  // Do not apply this rule if UDRHP-I or RHP is also detected.
   if (hasAbridged && hasDrhp && !hasUdrhp && !hasRhp) {
     return {
       type: "draft_abridged_prospectus",
@@ -613,13 +586,7 @@ function classifyDocument(text: string): {
     };
   }
 
-  // Standalone Draft Abridged Prospectus.
-  if (
-    hasAbridged &&
-    !hasUdrhp &&
-    !hasDrhp &&
-    !hasRhp
-  ) {
+  if (hasAbridged && !hasUdrhp && !hasDrhp && !hasRhp) {
     return {
       type: "draft_abridged_prospectus",
       underlying: null,
@@ -652,14 +619,9 @@ function classifyDocument(text: string): {
 
   const type = unique[0];
 
-  const underlying: UnderlyingDocumentType =
-    type === "drhp" || type === "udrhp_i" || type === "rhp"
-      ? type
-      : "other";
-
   return {
     type,
-    underlying,
+    underlying: type,
     status: "verified",
     signals,
   };
@@ -691,10 +653,7 @@ function classifyIpoType(text: string): {
   }
 
   if (main) {
-    return {
-      type: "Mainboard",
-      signals: ["MAINBOARD_SIGNAL"],
-    };
+    return { type: "Mainboard", signals: ["MAINBOARD_SIGNAL"] };
   }
 
   return {
@@ -719,9 +678,13 @@ function emptyResult(status: string): PdfResult {
   };
 }
 
-async function fetchPdf(candidate: Candidate) {
+async function fetchPdf(candidate: Candidate): Promise<Buffer | null> {
   try {
-    const response = await fetch(candidate.url, {
+    const candidateUrl = new URL(candidate.url);
+
+    if (!validPdf(candidateUrl)) return null;
+
+    const response = await fetch(candidateUrl.href, {
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(12000),
@@ -913,12 +876,98 @@ export async function verifySebiFiling(
   }
 }
 
+/**
+ * Re-verify a previously recorded official SEBI PDF.
+ * The URL is validated again, the PDF is downloaded again,
+ * and issuer/document classification are checked from its contents.
+ * Database metadata is never used as proof of classification.
+ */
+export async function verifyKnownSebiPdf(
+  pdfUrl: string,
+  companyName: string
+): Promise<PdfResult> {
+  try {
+    const url = new URL(pdfUrl);
+
+    if (!validPdf(url)) {
+      return emptyResult("invalid_known_pdf_url");
+    }
+
+    const candidate: Candidate = {
+      url: url.href,
+      label: "Previously recorded official SEBI PDF",
+    };
+
+    const buffer = await fetchPdf(candidate);
+
+    if (!buffer) {
+      return emptyResult("known_pdf_fetch_failed");
+    }
+
+    const first = await pdfParse(buffer, { max: 1 });
+    const firstPageText = first.text || "";
+
+    if (!issuerMatches(companyName, firstPageText)) {
+      return {
+        ...emptyResult("known_pdf_issuer_mismatch"),
+        issuerIdentityStatus: "conflict",
+        validationStatus: "invalid",
+        signals: ["KNOWN_PDF_FIRST_PAGE_ISSUER_MISMATCH"],
+      };
+    }
+
+    const parsed = await pdfParse(buffer);
+    const text = (parsed.text || "").slice(0, 2_000_000);
+
+    if (!text.trim()) {
+      return emptyResult("known_pdf_text_empty");
+    }
+
+    // Independently parse the first page again after full-document parsing.
+    const firstRecheck = await pdfParse(buffer, { max: 1 });
+
+    if (!issuerMatches(companyName, firstRecheck.text || "")) {
+      return {
+        ...emptyResult("known_pdf_issuer_mismatch"),
+        issuerIdentityStatus: "conflict",
+        validationStatus: "invalid",
+        signals: ["KNOWN_PDF_ISSUER_RECHECK_FAILED"],
+      };
+    }
+
+    const doc = classifyDocument(text);
+    const ipo = classifyIpoType(text);
+
+    return {
+      status: "known_pdf_reverified",
+      pdfUrl: url.href,
+      pdfHash: hash(buffer),
+      ipoType: ipo.type,
+      documentType: doc.type,
+      underlyingDocumentType: doc.underlying,
+      documentClassificationStatus: doc.status,
+      issuerIdentityStatus: "verified",
+      validationStatus:
+        doc.status === "verified" ? "valid" : "unverified",
+      signals: [
+        "KNOWN_OFFICIAL_SEBI_PDF_REDOWNLOADED",
+        "EXACT_ISSUER_PHRASE_FOUND_ON_FIRST_PAGE",
+        ...doc.signals,
+        ...ipo.signals,
+      ],
+      issuerMatch: true,
+    };
+  } catch (error) {
+    console.error("Known SEBI PDF verification error:", error);
+    return emptyResult("known_pdf_fetch_failed");
+  }
+}
+
 function stageForVerifiedDocument(
   type: DocumentType,
   underlying: UnderlyingDocumentType | null
 ): string | null {
   if (type === "drhp") return "drhp_filed";
-
   if (type === "udrhp_i") return "udrhp_filed";
 
   if (
@@ -958,7 +1007,6 @@ export async function savePdfEvidence(
 ): Promise<number> {
   if (!result.pdfUrl || !result.issuerMatch) return 0;
 
-  // This verifier is strictly for SEBI records.
   if (queue.source_name !== "SEBI") {
     throw new Error("SEBI verifier cannot process non-SEBI queue records.");
   }
@@ -976,8 +1024,6 @@ export async function savePdfEvidence(
     review_status: queue.review_status,
   };
 
-  // The document type is included in the hash so v8 classification
-  // creates a new evidence record instead of overwriting older evidence.
   const evidenceHash = hash(
     `SEBI|${result.documentType || "ambiguous"}|${result.underlyingDocumentType || "no-underlying"}|${result.pdfUrl}|${result.pdfHash || "nohash"}`
   );
@@ -1069,8 +1115,6 @@ export async function savePdfEvidence(
     updated++;
   }
 
-  // Only fully verified documents with a recognized lifecycle
-  // relationship create or upgrade lifecycle assessments.
   if (
     result.documentClassificationStatus === "verified" &&
     result.issuerIdentityStatus === "verified" &&
@@ -1153,8 +1197,6 @@ export async function savePdfEvidence(
         }
 
         if (existing) {
-          // Only pending assessments may be upgraded.
-          // Existing verified, rejected and conflict decisions are preserved.
           if (existing.assessment_status === "pending") {
             const { error: updateError } = await supabaseAdmin
               .from("ipo_lifecycle_assessments")
@@ -1183,7 +1225,6 @@ export async function savePdfEvidence(
               ...assessmentPayload,
             });
 
-          // Handle a concurrent insert without overwriting a final decision.
           if (insertError) {
             if (insertError.code !== "23505") {
               throw new Error(insertError.message);
@@ -1223,4 +1264,4 @@ export async function savePdfEvidence(
   }
 
   return updated;
-    }
+}

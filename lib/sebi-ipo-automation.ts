@@ -585,9 +585,11 @@ function classifyDocument(text: string): {
   const detectedType = unique[0];
 
   const underlying: UnderlyingDocumentType | null =
-    detectedType === "draft_abridged_prospectus"
-      ? null
-      : detectedType;
+  detectedType === "draft_abridged_prospectus" ||
+  detectedType === "addendum" ||
+  detectedType === "other"
+    ? null
+    : detectedType;
 
   return {
     type: detectedType,

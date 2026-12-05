@@ -14,6 +14,9 @@ export const maxDuration = 60;
 
 const BATCH_SIZE = 1;
 const STALE_PROCESSING_MINUTES = 10;
+const MAX_ATTEMPTS = 3;
+
+type VerificationMode = "pending" | "failed" | "stale";
 
 function json(body: unknown, status = 200) {
   return NextResponse.json(body, {
@@ -46,6 +49,16 @@ function getPayload(value: unknown): Record<string, unknown> {
   return {};
 }
 
+function getAttemptCount(payload: Record<string, unknown>): number {
+  const value = Number(payload.pdf_verification_attempts ?? 0);
+
+  if (!Number.isFinite(value) || value < 0) {
+    return 0;
+  }
+
+  return Math.floor(value);
+}
+
 async function logResult(
   status: "success" | "failed",
   message: string
@@ -67,77 +80,136 @@ async function logResult(
   }
 }
 
+async function loadBatch(staleBefore: string) {
+  const selectedColumns =
+    "id, source_name, source_url, external_id, company_name, ipo_type, drhp_filed_date, detected_status, raw_payload, content_hash, review_status";
+
+  // Priority 1: New pending records.
+  const { data: pendingRows, error: pendingError } =
+    await supabaseAdmin
+      .from("ipo_import_queue")
+      .select(selectedColumns)
+      .eq("source_name", "SEBI")
+      .eq("review_status", "pending")
+      .filter(
+        "raw_payload->>pdf_verification_status",
+        "eq",
+        "pending"
+      )
+      .order("created_at", { ascending: true })
+      .limit(BATCH_SIZE);
+
+  if (pendingError) {
+    throw new Error(
+      `Unable to load pending SEBI records: ${pendingError.message}`
+    );
+  }
+
+  if (pendingRows?.length) {
+    return {
+      queue: pendingRows as QueueRecord[],
+      mode: "pending" as VerificationMode,
+    };
+  }
+
+  // Priority 2: Retry failed records below the attempt limit.
+  const { data: failedRows, error: failedError } =
+    await supabaseAdmin
+      .from("ipo_import_queue")
+      .select(selectedColumns)
+      .eq("source_name", "SEBI")
+      .eq("review_status", "pending")
+      .filter(
+        "raw_payload->>pdf_verification_status",
+        "eq",
+        "failed"
+      )
+      .order("created_at", { ascending: true })
+      .limit(50);
+
+  if (failedError) {
+    throw new Error(
+      `Unable to load failed SEBI records: ${failedError.message}`
+    );
+  }
+
+  const retryableRows = (failedRows || [])
+    .filter((row) => {
+      const payload = getPayload(row.raw_payload);
+      return getAttemptCount(payload) < MAX_ATTEMPTS;
+    })
+    .slice(0, BATCH_SIZE) as QueueRecord[];
+
+  if (retryableRows.length) {
+    return {
+      queue: retryableRows,
+      mode: "failed" as VerificationMode,
+    };
+  }
+
+  // Priority 3: Recover records left in processing after a timeout.
+  const { data: staleRows, error: staleError } =
+    await supabaseAdmin
+      .from("ipo_import_queue")
+      .select(selectedColumns)
+      .eq("source_name", "SEBI")
+      .eq("review_status", "pending")
+      .filter(
+        "raw_payload->>pdf_verification_status",
+        "eq",
+        "processing"
+      )
+      .filter(
+        "raw_payload->>pdf_verification_started_at",
+        "lt",
+        staleBefore
+      )
+      .order("created_at", { ascending: true })
+      .limit(50);
+
+  if (staleError) {
+    throw new Error(
+      `Unable to load stale SEBI records: ${staleError.message}`
+    );
+  }
+
+  const recoverableRows = (staleRows || [])
+    .filter((row) => {
+      const payload = getPayload(row.raw_payload);
+      return getAttemptCount(payload) < MAX_ATTEMPTS;
+    })
+    .slice(0, BATCH_SIZE) as QueueRecord[];
+
+  if (recoverableRows.length) {
+    return {
+      queue: recoverableRows,
+      mode: "stale" as VerificationMode,
+    };
+  }
+
+  return {
+    queue: [] as QueueRecord[],
+    mode: "pending" as VerificationMode,
+  };
+}
+
 async function runVerification() {
   try {
     const staleBefore = new Date(
       Date.now() - STALE_PROCESSING_MINUTES * 60 * 1000
     ).toISOString();
 
-    const selectedColumns =
-      "id, source_name, source_url, external_id, company_name, ipo_type, drhp_filed_date, detected_status, raw_payload, content_hash, review_status";
-
-    // First priority: records waiting for verification.
-    const { data: pendingRows, error: pendingError } =
-      await supabaseAdmin
-        .from("ipo_import_queue")
-        .select(selectedColumns)
-        .eq("source_name", "SEBI")
-        .eq("review_status", "pending")
-        .filter(
-          "raw_payload->>pdf_verification_status",
-          "eq",
-          "pending"
-        )
-        .order("created_at", { ascending: true })
-        .limit(BATCH_SIZE);
-
-    if (pendingError) {
-      throw new Error(
-        `Unable to load pending SEBI records: ${pendingError.message}`
-      );
-    }
-
-    let queue = (pendingRows || []) as QueueRecord[];
-    let recoveringStaleRecord = false;
-
-    // Recover a record left in processing after a server timeout.
-    if (!queue.length) {
-      const { data: staleRows, error: staleError } =
-        await supabaseAdmin
-          .from("ipo_import_queue")
-          .select(selectedColumns)
-          .eq("source_name", "SEBI")
-          .eq("review_status", "pending")
-          .filter(
-            "raw_payload->>pdf_verification_status",
-            "eq",
-            "processing"
-          )
-          .filter(
-            "raw_payload->>pdf_verification_started_at",
-            "lt",
-            staleBefore
-          )
-          .order("created_at", { ascending: true })
-          .limit(BATCH_SIZE);
-
-      if (staleError) {
-        throw new Error(
-          `Unable to load stale SEBI records: ${staleError.message}`
-        );
-      }
-
-      queue = (staleRows || []) as QueueRecord[];
-      recoveringStaleRecord = queue.length > 0;
-    }
+    const { queue, mode } = await loadBatch(staleBefore);
 
     if (!queue.length) {
       return json({
         success: true,
         status: "nothing_pending",
         processed: 0,
-        message: "No pending or stale SEBI PDF verification records were found.",
+        message:
+          "No pending, retryable or stale SEBI PDF verification records were found.",
         batchSize: BATCH_SIZE,
+        maxAttempts: MAX_ATTEMPTS,
       });
     }
 
@@ -151,6 +223,7 @@ async function runVerification() {
     const results: Array<{
       company: string;
       status: string;
+      attempts: number;
       pdfFound: boolean;
       issuerMatched: boolean;
       documentType: string | null;
@@ -159,9 +232,11 @@ async function runVerification() {
 
     for (const item of queue) {
       const oldPayload = getPayload(item.raw_payload);
+      const previousAttempts = getAttemptCount(oldPayload);
+      const attemptNumber = previousAttempts + 1;
       const startedAt = new Date().toISOString();
 
-      // Claim the record conditionally to prevent parallel processing.
+      // Claim the record and increment attempts exactly once.
       let claimQuery = supabaseAdmin
         .from("ipo_import_queue")
         .update({
@@ -169,12 +244,14 @@ async function runVerification() {
             ...oldPayload,
             pdf_verification_status: "processing",
             pdf_verification_started_at: startedAt,
+            pdf_verification_attempts: attemptNumber,
+            pdf_verification_last_attempt_at: startedAt,
           },
         })
         .eq("id", item.id)
         .eq("review_status", "pending");
 
-      if (recoveringStaleRecord) {
+      if (mode === "stale") {
         claimQuery = claimQuery
           .filter(
             "raw_payload->>pdf_verification_status",
@@ -190,9 +267,16 @@ async function runVerification() {
         claimQuery = claimQuery.filter(
           "raw_payload->>pdf_verification_status",
           "eq",
-          "pending"
+          mode
         );
       }
+
+      // Protect against another worker claiming the same record.
+      claimQuery = claimQuery.filter(
+        "raw_payload->>pdf_verification_attempts",
+        "eq",
+        String(previousAttempts)
+      );
 
       const { data: claimed, error: claimError } = await claimQuery
         .select("id")
@@ -204,6 +288,7 @@ async function runVerification() {
         results.push({
           company: item.company_name,
           status: "unable_to_claim_record",
+          attempts: previousAttempts,
           pdfFound: false,
           issuerMatched: false,
           documentType: null,
@@ -219,6 +304,7 @@ async function runVerification() {
         results.push({
           company: item.company_name,
           status: "already_claimed_or_updated",
+          attempts: previousAttempts,
           pdfFound: false,
           issuerMatched: false,
           documentType: null,
@@ -244,7 +330,7 @@ async function runVerification() {
 
         let updated = 0;
 
-        // Save PDF evidence only when the issuer identity matches.
+        // Save PDF evidence only when issuer identity matches.
         if (result.pdfUrl && result.issuerMatch) {
           updated = await savePdfEvidence(item, result);
           classificationsUpdated += updated;
@@ -255,6 +341,8 @@ async function runVerification() {
           pdf_verification_status: "completed",
           pdf_verification_started_at: startedAt,
           pdf_verification_completed_at: new Date().toISOString(),
+          pdf_verification_attempts: attemptNumber,
+          pdf_verification_last_attempt_at: startedAt,
           pdf_verification_result: {
             status: result.status,
             pdf_url: result.pdfUrl,
@@ -272,17 +360,31 @@ async function runVerification() {
           },
         };
 
-        const { error: finishError } = await supabaseAdmin
-          .from("ipo_import_queue")
-          .update({
-            raw_payload: completedPayload,
-          })
-          .eq("id", item.id)
-          .eq("review_status", "pending");
+        const { data: finished, error: finishError } =
+          await supabaseAdmin
+            .from("ipo_import_queue")
+            .update({
+              raw_payload: completedPayload,
+            })
+            .eq("id", item.id)
+            .eq("review_status", "pending")
+            .filter(
+              "raw_payload->>pdf_verification_status",
+              "eq",
+              "processing"
+            )
+            .select("id")
+            .maybeSingle();
 
         if (finishError) {
           throw new Error(
             `Unable to save verification result: ${finishError.message}`
+          );
+        }
+
+        if (!finished) {
+          throw new Error(
+            "Verification result was not saved because the record changed during processing."
           );
         }
 
@@ -291,6 +393,7 @@ async function runVerification() {
         results.push({
           company: item.company_name,
           status: result.status,
+          attempts: attemptNumber,
           pdfFound: Boolean(result.pdfUrl),
           issuerMatched: result.issuerMatch,
           documentType: result.documentType,
@@ -310,19 +413,34 @@ async function runVerification() {
           message
         );
 
-        const { error: failureUpdateError } = await supabaseAdmin
-          .from("ipo_import_queue")
-          .update({
-            raw_payload: {
-              ...oldPayload,
-              pdf_verification_status: "failed",
-              pdf_verification_started_at: startedAt,
-              pdf_verification_failed_at: new Date().toISOString(),
-              pdf_verification_error: message.slice(0, 300),
-            },
-          })
-          .eq("id", item.id)
-          .eq("review_status", "pending");
+        const failureStatus =
+          attemptNumber >= MAX_ATTEMPTS
+            ? "needs_review"
+            : "failed";
+
+        const failurePayload = {
+          ...oldPayload,
+          pdf_verification_status: failureStatus,
+          pdf_verification_started_at: startedAt,
+          pdf_verification_failed_at: new Date().toISOString(),
+          pdf_verification_attempts: attemptNumber,
+          pdf_verification_last_attempt_at: startedAt,
+          pdf_verification_error: message.slice(0, 300),
+        };
+
+        const { error: failureUpdateError } =
+          await supabaseAdmin
+            .from("ipo_import_queue")
+            .update({
+              raw_payload: failurePayload,
+            })
+            .eq("id", item.id)
+            .eq("review_status", "pending")
+            .filter(
+              "raw_payload->>pdf_verification_status",
+              "eq",
+              "processing"
+            );
 
         if (failureUpdateError) {
           console.error(
@@ -333,7 +451,8 @@ async function runVerification() {
 
         results.push({
           company: item.company_name,
-          status: "verification_failed",
+          status: failureStatus,
+          attempts: attemptNumber,
           pdfFound: false,
           issuerMatched: false,
           documentType: null,
@@ -351,9 +470,7 @@ async function runVerification() {
 
     return json({
       success: true,
-      status: failed
-        ? "partial_success"
-        : "completed",
+      status: failed ? "partial_success" : "completed",
       batchSize: BATCH_SIZE,
       selected: queue.length,
       processed,
@@ -362,7 +479,8 @@ async function runVerification() {
       classificationsUpdated,
       failed,
       skipped,
-      recoveringStaleRecord,
+      verificationMode: mode,
+      maxAttempts: MAX_ATTEMPTS,
       results,
       message,
       moreBatchesMayRemain: queue.length === BATCH_SIZE,

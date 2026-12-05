@@ -16,7 +16,7 @@ const BATCH_SIZE = 1;
 const STALE_PROCESSING_MINUTES = 10;
 const MAX_ATTEMPTS = 3;
 
-type VerificationMode = "pending" | "failed" | "stale";
+type VerificationMode = "pending" | "failed" | "stale" | "reverify";
 
 type QueueRecord = {
   id: string;
@@ -45,16 +45,13 @@ function getPayload(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
   }
-
   return {};
 }
 
 function getAttemptCount(payload: Record<string, unknown>): number {
   const value = Number(payload.pdf_verification_attempts ?? 0);
 
-  if (!Number.isFinite(value) || value < 0) {
-    return 0;
-  }
+  if (!Number.isFinite(value) || value < 0) return 0;
 
   return Math.floor(value);
 }
@@ -80,10 +77,6 @@ async function logResult(
   }
 }
 
-/**
- * A result is verified only when all three checks pass.
- * Issuer match alone is never enough.
- */
 function isFullyVerified(result: {
   issuerMatch: boolean;
   documentClassificationStatus: string;
@@ -98,10 +91,6 @@ function isFullyVerified(result: {
   );
 }
 
-/**
- * Only temporary failures should be retried.
- * Ambiguous or conflicting evidence goes to manual review.
- */
 function isRetryableResult(status: string): boolean {
   if (
     status === "pdf_not_found" ||
@@ -114,17 +103,12 @@ function isRetryableResult(status: string): boolean {
 
   if (status.startsWith("detail_page_http_")) {
     const code = Number(status.replace("detail_page_http_", ""));
-
     return code === 429 || (code >= 500 && code <= 599);
   }
 
   return false;
 }
 
-/**
- * Promote exhausted failed/stale records to needs_review.
- * They must not remain stuck in failed or processing forever.
- */
 async function promoteExhaustedRows(
   rows: QueueRecord[],
   expectedStatus: "failed" | "processing",
@@ -133,9 +117,7 @@ async function promoteExhaustedRows(
   for (const row of rows) {
     const payload = getPayload(row.raw_payload);
 
-    if (getAttemptCount(payload) < MAX_ATTEMPTS) {
-      continue;
-    }
+    if (getAttemptCount(payload) < MAX_ATTEMPTS) continue;
 
     const updatedPayload = {
       ...payload,
@@ -149,9 +131,7 @@ async function promoteExhaustedRows(
 
     let query = supabaseAdmin
       .from("ipo_import_queue")
-      .update({
-        raw_payload: updatedPayload,
-      })
+      .update({ raw_payload: updatedPayload })
       .eq("id", row.id)
       .eq("review_status", "pending")
       .filter(
@@ -180,9 +160,45 @@ async function promoteExhaustedRows(
   }
 }
 
-async function loadBatch(staleBefore: string) {
+async function loadBatch(
+  staleBefore: string,
+  reverifyIds?: string[]
+) {
   const selectedColumns =
     "id, source_name, source_url, external_id, company_name, ipo_type, drhp_filed_date, detected_status, raw_payload, content_hash, review_status";
+
+  // Controlled re-verification: only explicitly selected needs_review rows.
+  if (reverifyIds?.length) {
+    const { data, error } = await supabaseAdmin
+      .from("ipo_import_queue")
+      .select(selectedColumns)
+      .eq("source_name", "SEBI")
+      .eq("review_status", "pending")
+      .filter(
+        "raw_payload->>pdf_verification_status",
+        "eq",
+        "needs_review"
+      )
+      .in("id", reverifyIds)
+      .order("created_at", { ascending: true });
+
+    if (error) {
+      throw new Error(
+        `Unable to load selected re-verification records: ${error.message}`
+      );
+    }
+
+    const eligibleRows = ((data || []) as QueueRecord[])
+      .filter((row) => {
+        return getAttemptCount(getPayload(row.raw_payload)) < MAX_ATTEMPTS;
+      })
+      .slice(0, BATCH_SIZE);
+
+    return {
+      queue: eligibleRows,
+      mode: "reverify" as VerificationMode,
+    };
+  }
 
   // Priority 1: New pending records.
   const { data: pendingRows, error: pendingError } =
@@ -239,8 +255,7 @@ async function loadBatch(staleBefore: string) {
 
   const retryableRows = failedRecords
     .filter((row) => {
-      const payload = getPayload(row.raw_payload);
-      return getAttemptCount(payload) < MAX_ATTEMPTS;
+      return getAttemptCount(getPayload(row.raw_payload)) < MAX_ATTEMPTS;
     })
     .slice(0, BATCH_SIZE);
 
@@ -287,8 +302,7 @@ async function loadBatch(staleBefore: string) {
 
   const recoverableRows = staleRecords
     .filter((row) => {
-      const payload = getPayload(row.raw_payload);
-      return getAttemptCount(payload) < MAX_ATTEMPTS;
+      return getAttemptCount(getPayload(row.raw_payload)) < MAX_ATTEMPTS;
     })
     .slice(0, BATCH_SIZE);
 
@@ -305,23 +319,28 @@ async function loadBatch(staleBefore: string) {
   };
 }
 
-async function runVerification() {
+async function runVerification(reverifyIds?: string[]) {
   try {
     const staleBefore = new Date(
       Date.now() - STALE_PROCESSING_MINUTES * 60 * 1000
     ).toISOString();
 
-    const { queue, mode } = await loadBatch(staleBefore);
+    const { queue, mode } = await loadBatch(
+      staleBefore,
+      reverifyIds
+    );
 
     if (!queue.length) {
       return json({
         success: true,
         status: "nothing_pending",
         processed: 0,
-        message:
-          "No pending, retryable or stale SEBI PDF verification records were found.",
+        message: reverifyIds?.length
+          ? "No eligible selected needs_review records found. Check their status and attempt count."
+          : "No pending, retryable or stale SEBI PDF verification records were found.",
         batchSize: BATCH_SIZE,
         maxAttempts: MAX_ATTEMPTS,
+        verificationMode: mode,
         automaticPublication: false,
         automaticLinking: false,
       });
@@ -354,7 +373,7 @@ async function runVerification() {
       const attemptNumber = previousAttempts + 1;
       const startedAt = new Date().toISOString();
 
-      // Atomically claim the record.
+      // Atomically claim the selected queue record.
       let claimQuery = supabaseAdmin
         .from("ipo_import_queue")
         .update({
@@ -385,7 +404,7 @@ async function runVerification() {
         claimQuery = claimQuery.filter(
           "raw_payload->>pdf_verification_status",
           "eq",
-          mode
+          mode === "reverify" ? "needs_review" : mode
         );
       }
 
@@ -394,7 +413,6 @@ async function runVerification() {
 
       if (claimError) {
         failed++;
-
         results.push({
           company: item.company_name,
           status: "unable_to_claim_record",
@@ -405,13 +423,11 @@ async function runVerification() {
           documentType: null,
           ipoType: null,
         });
-
         continue;
       }
 
       if (!claimed) {
         skipped++;
-
         results.push({
           company: item.company_name,
           status: "already_claimed_or_updated",
@@ -422,7 +438,6 @@ async function runVerification() {
           documentType: null,
           ipoType: null,
         });
-
         continue;
       }
 
@@ -432,17 +447,11 @@ async function runVerification() {
           item.company_name
         );
 
-        if (result.pdfUrl) {
-          pdfFound++;
-        }
-
-        if (result.issuerMatch) {
-          issuerMatched++;
-        }
+        if (result.pdfUrl) pdfFound++;
+        if (result.issuerMatch) issuerMatched++;
 
         let updated = 0;
 
-        // Save evidence only when issuer identity matches.
         if (result.pdfUrl && result.issuerMatch) {
           updated = await savePdfEvidence(item, result);
           classificationsUpdated += updated;
@@ -469,8 +478,7 @@ async function runVerification() {
           pdf_sha256: result.pdfHash,
           issuer_match: result.issuerMatch,
           document_type: result.documentType,
-          underlying_document_type:
-            result.underlyingDocumentType,
+          underlying_document_type: result.underlyingDocumentType,
           document_classification_status:
             result.documentClassificationStatus,
           issuer_identity_status: result.issuerIdentityStatus,
@@ -507,9 +515,7 @@ async function runVerification() {
         const { data: finished, error: finishError } =
           await supabaseAdmin
             .from("ipo_import_queue")
-            .update({
-              raw_payload: finalPayload,
-            })
+            .update({ raw_payload: finalPayload })
             .eq("id", item.id)
             .eq("review_status", "pending")
             .filter(
@@ -534,11 +540,8 @@ async function runVerification() {
 
         processed++;
 
-        if (finalStatus === "verified") {
-          verified++;
-        } else if (finalStatus === "needs_review") {
-          needsReview++;
-        }
+        if (finalStatus === "verified") verified++;
+        else if (finalStatus === "needs_review") needsReview++;
 
         results.push({
           company: item.company_name,
@@ -576,8 +579,7 @@ async function runVerification() {
           pdf_verification_attempts: attemptNumber,
           pdf_verification_last_attempt_at: startedAt,
           pdf_verification_error: message.slice(0, 300),
-          pdf_verification_retryable:
-            failureStatus === "failed",
+          pdf_verification_retryable: failureStatus === "failed",
         };
 
         if (failureStatus === "needs_review") {
@@ -591,9 +593,7 @@ async function runVerification() {
         const { error: failureUpdateError } =
           await supabaseAdmin
             .from("ipo_import_queue")
-            .update({
-              raw_payload: failurePayload,
-            })
+            .update({ raw_payload: failurePayload })
             .eq("id", item.id)
             .eq("review_status", "pending")
             .filter(
@@ -633,9 +633,7 @@ async function runVerification() {
 
     return json({
       success: true,
-      status: failed
-        ? "partial_success"
-        : "completed",
+      status: failed ? "partial_success" : "completed",
       batchSize: BATCH_SIZE,
       selected: queue.length,
       processed,
@@ -662,15 +660,10 @@ async function runVerification() {
         : "Unknown PDF verification error";
 
     console.error("SEBI PDF verification batch failed:", message);
-
     await logResult("failed", message);
 
     return json(
-      {
-        success: false,
-        status: "failed",
-        error: message,
-      },
+      { success: false, status: "failed", error: message },
       502
     );
   }
@@ -691,6 +684,33 @@ export async function POST(request: NextRequest) {
 
     if (!auth.authorized) {
       return auth.response;
+    }
+
+    const body = await request.json().catch(() => ({}));
+
+    if (body?.mode === "reverify") {
+      const ids = body.queueIds;
+
+      if (
+        !Array.isArray(ids) ||
+        ids.length < 1 ||
+        ids.length > 10 ||
+        !ids.every(
+          (id: unknown) =>
+            typeof id === "string" &&
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+        )
+      ) {
+        return json(
+          {
+            success: false,
+            error: "Reverification requires 1 to 10 valid queue IDs.",
+          },
+          400
+        );
+      }
+
+      return await runVerification([...new Set(ids)]);
     }
 
     return await runVerification();

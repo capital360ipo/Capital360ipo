@@ -183,6 +183,97 @@ export default function IpoCollectorButton() {
     }
   }
 
+  async function runTargetReverification() {
+    if (collecting || verifying) return;
+
+    setVerifying(true);
+    setVerification(null);
+
+    const queueIds = [
+      "5ab0b46f-462b-46dd-b037-8a5c5cfb5155",
+      "3060b892-e07b-40f7-af98-15786a159274",
+    ];
+
+    const combined: VerificationResult = {
+      success: true,
+      status: "reverify_v8_complete",
+      selected: 0,
+      processed: 0,
+      pdfFound: 0,
+      issuerMatched: 0,
+      classificationsUpdated: 0,
+      failed: 0,
+      skipped: 0,
+      results: [],
+    };
+
+    try {
+      for (const queueId of queueIds) {
+        const response = await fetch(
+          "/api/automation/sebi-pdf-verify",
+          {
+            method: "POST",
+            credentials: "same-origin",
+            cache: "no-store",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              mode: "reverify",
+              queueIds: [queueId],
+            }),
+          }
+        );
+
+        const data =
+          await readApiResponse<VerificationResult>(response);
+
+        if (!data.success) {
+          throw new Error(
+            data.error || "V8 re-verification failed."
+          );
+        }
+
+        combined.selected =
+          (combined.selected ?? 0) + (data.selected ?? 0);
+
+        combined.processed =
+          (combined.processed ?? 0) + (data.processed ?? 0);
+
+        combined.pdfFound =
+          (combined.pdfFound ?? 0) + (data.pdfFound ?? 0);
+
+        combined.issuerMatched =
+          (combined.issuerMatched ?? 0) +
+          (data.issuerMatched ?? 0);
+
+        combined.classificationsUpdated =
+          (combined.classificationsUpdated ?? 0) +
+          (data.classificationsUpdated ?? 0);
+
+        combined.failed =
+          (combined.failed ?? 0) + (data.failed ?? 0);
+
+        combined.skipped =
+          (combined.skipped ?? 0) + (data.skipped ?? 0);
+
+        combined.results?.push(...(data.results ?? []));
+      }
+
+      combined.message =
+        "Hunger Pangs Limited aur GAMP Services Limited ki V8 re-verification requests complete ho gayi hain.";
+
+      setVerification(combined);
+    } catch (error) {
+      setVerification({
+        success: false,
+        error: getNetworkError(error),
+      });
+    } finally {
+      setVerifying(false);
+    }
+  }
+
   return (
     <section className="mt-6 rounded-2xl border border-emerald-500/30 bg-slate-900 p-6">
       <p className="text-sm font-semibold text-emerald-400">
@@ -223,6 +314,17 @@ export default function IpoCollectorButton() {
               ? "Run Next PDF Batch"
               : "Run PDF Verification"}
         </button>
+
+        <button
+          type="button"
+          onClick={runTargetReverification}
+          disabled={collecting || verifying}
+          className="rounded-lg bg-amber-500 px-5 py-3 text-sm font-bold text-slate-950 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {verifying
+            ? "Re-verifying V8..."
+            : "Reverify Hunger Pangs + GAMP (V8)"}
+        </button>
       </div>
 
       {collection && (
@@ -238,45 +340,14 @@ export default function IpoCollectorButton() {
           ) : (
             <>
               <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <Metric
-                  label="Detected"
-                  value={collection.collection?.detected ?? 0}
-                />
-
-                <Metric
-                  label="Processed"
-                  value={collection.collection?.processed ?? 0}
-                />
-
-                <Metric
-                  label="Inserted"
-                  value={collection.collection?.inserted ?? 0}
-                />
-
-                <Metric
-                  label="Duplicates"
-                  value={collection.collection?.duplicates ?? 0}
-                />
-
-                <Metric
-                  label="Evidence Inserted"
-                  value={collection.collection?.evidenceInserted ?? 0}
-                />
-
-                <Metric
-                  label="Evidence Duplicates"
-                  value={collection.collection?.evidenceDuplicates ?? 0}
-                />
-
-                <Metric
-                  label="Queue Errors"
-                  value={collection.collection?.queueErrors ?? 0}
-                />
-
-                <Metric
-                  label="Remaining in Listing"
-                  value={collection.collection?.remainingInListing ?? 0}
-                />
+                <Metric label="Detected" value={collection.collection?.detected ?? 0} />
+                <Metric label="Processed" value={collection.collection?.processed ?? 0} />
+                <Metric label="Inserted" value={collection.collection?.inserted ?? 0} />
+                <Metric label="Duplicates" value={collection.collection?.duplicates ?? 0} />
+                <Metric label="Evidence Inserted" value={collection.collection?.evidenceInserted ?? 0} />
+                <Metric label="Evidence Duplicates" value={collection.collection?.evidenceDuplicates ?? 0} />
+                <Metric label="Queue Errors" value={collection.collection?.queueErrors ?? 0} />
+                <Metric label="Remaining in Listing" value={collection.collection?.remainingInListing ?? 0} />
               </div>
 
               {collection.collection?.message && (
@@ -318,40 +389,13 @@ export default function IpoCollectorButton() {
               )}
 
               <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <Metric
-                  label="Selected"
-                  value={verification.selected ?? 0}
-                />
-
-                <Metric
-                  label="Processed"
-                  value={verification.processed ?? 0}
-                />
-
-                <Metric
-                  label="PDF Found"
-                  value={verification.pdfFound ?? 0}
-                />
-
-                <Metric
-                  label="Issuer Matched"
-                  value={verification.issuerMatched ?? 0}
-                />
-
-                <Metric
-                  label="Evidence Updated"
-                  value={verification.classificationsUpdated ?? 0}
-                />
-
-                <Metric
-                  label="Failed"
-                  value={verification.failed ?? 0}
-                />
-
-                <Metric
-                  label="Skipped"
-                  value={verification.skipped ?? 0}
-                />
+                <Metric label="Selected" value={verification.selected ?? 0} />
+                <Metric label="Processed" value={verification.processed ?? 0} />
+                <Metric label="PDF Found" value={verification.pdfFound ?? 0} />
+                <Metric label="Issuer Matched" value={verification.issuerMatched ?? 0} />
+                <Metric label="Evidence Updated" value={verification.classificationsUpdated ?? 0} />
+                <Metric label="Failed" value={verification.failed ?? 0} />
+                <Metric label="Skipped" value={verification.skipped ?? 0} />
               </div>
 
               {verification.message && (
@@ -378,10 +422,7 @@ export default function IpoCollectorButton() {
                       <p className="text-xs text-slate-400">
                         PDF: {item.pdfFound ? "Found" : "Not found"}
                         {" · "}
-                        Issuer:{" "}
-                        {item.issuerMatched
-                          ? "Matched"
-                          : "Not matched"}
+                        Issuer: {item.issuerMatched ? "Matched" : "Not matched"}
                       </p>
 
                       <p className="text-xs text-slate-400">

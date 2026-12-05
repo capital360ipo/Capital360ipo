@@ -83,7 +83,7 @@ async function runCollection() {
 
     console.error("SEBI listing collection failed:", message);
 
-    await logResult("failed", message);
+    await logResult(collection.success ? "success" : "failed", message);
 
     return json(
       {

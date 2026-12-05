@@ -14,7 +14,7 @@ const MAX_PDF_SIZE = 15 * 1024 * 1024;
 const MAX_PDF_CANDIDATES = 8;
 const MAX_PDF_SCAN_TOTAL = 45 * 1024 * 1024;
 
-const VERIFIER_VERSION = "capital360ipo_pdf_verifier_v3";
+const VERIFIER_VERSION = "capital360ipo_pdf_verifier_v4";
 
 const AUTOMATED_VERIFIER_VERSIONS = new Set([
   "capital360ipo_pdf_verifier_v1",

@@ -47,13 +47,23 @@ async function runCollection() {
   try {
     const collection = await collectSebiListings();
 
-    const message = collection.message;
+    const message = [
+      `SEBI collection completed.`,
+      `Detected: ${collection.detected}.`,
+      `Processed: ${collection.processed}.`,
+      `Inserted: ${collection.inserted}.`,
+      `Duplicates: ${collection.duplicates}.`,
+      `Evidence inserted: ${collection.evidenceInserted}.`,
+      `Evidence duplicates: ${collection.evidenceDuplicates}.`,
+      `Queue errors: ${collection.queueErrors}.`,
+      `Remaining in listing: ${collection.remainingInListing}.`,
+    ].join(" ");
 
     await logResult("success", message);
 
     return json({
-      success: true,
-      status: "success",
+      success: collection.success,
+      status: collection.success ? "success" : "failed",
       collection,
       pdfVerification: {
         status: "not_started",
@@ -64,7 +74,7 @@ async function runCollection() {
       automaticVerification: false,
       automaticPublication: false,
       review_status: "pending",
-    });
+    }, collection.success ? 200 : 502);
   } catch (error) {
     const message =
       error instanceof Error

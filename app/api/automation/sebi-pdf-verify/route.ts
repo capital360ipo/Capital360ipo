@@ -18,15 +18,6 @@ const MAX_ATTEMPTS = 3;
 
 type VerificationMode = "pending" | "failed" | "stale";
 
-function json(body: unknown, status = 200) {
-  return NextResponse.json(body, {
-    status,
-    headers: {
-      "Cache-Control": "no-store, no-cache, must-revalidate",
-    },
-  });
-}
-
 type QueueRecord = {
   id: string;
   source_name: string;
@@ -40,6 +31,15 @@ type QueueRecord = {
   content_hash: string;
   review_status: string;
 };
+
+function json(body: unknown, status = 200) {
+  return NextResponse.json(body, {
+    status,
+    headers: {
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+    },
+  });
+}
 
 function getPayload(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -80,6 +80,106 @@ async function logResult(
   }
 }
 
+/**
+ * A result is verified only when all three checks pass.
+ * Issuer match alone is never enough.
+ */
+function isFullyVerified(result: {
+  issuerMatch: boolean;
+  documentClassificationStatus: string;
+  issuerIdentityStatus: string;
+  validationStatus: string;
+}): boolean {
+  return (
+    result.issuerMatch === true &&
+    result.documentClassificationStatus === "verified" &&
+    result.issuerIdentityStatus === "verified" &&
+    result.validationStatus === "valid"
+  );
+}
+
+/**
+ * Only temporary failures should be retried.
+ * Ambiguous or conflicting evidence goes to manual review.
+ */
+function isRetryableResult(status: string): boolean {
+  if (
+    status === "pdf_not_found" ||
+    status === "pdf_fetch_failed" ||
+    status === "pdf_candidate_scan_incomplete" ||
+    status === "pdf_text_empty"
+  ) {
+    return true;
+  }
+
+  if (status.startsWith("detail_page_http_")) {
+    const code = Number(status.replace("detail_page_http_", ""));
+
+    return code === 429 || (code >= 500 && code <= 599);
+  }
+
+  return false;
+}
+
+/**
+ * Promote exhausted failed/stale records to needs_review.
+ * They must not remain stuck in failed or processing forever.
+ */
+async function promoteExhaustedRows(
+  rows: QueueRecord[],
+  expectedStatus: "failed" | "processing",
+  staleBefore?: string
+) {
+  for (const row of rows) {
+    const payload = getPayload(row.raw_payload);
+
+    if (getAttemptCount(payload) < MAX_ATTEMPTS) {
+      continue;
+    }
+
+    const updatedPayload = {
+      ...payload,
+      pdf_verification_status: "needs_review",
+      pdf_verification_needs_review_at: new Date().toISOString(),
+      pdf_verification_error:
+        typeof payload.pdf_verification_error === "string"
+          ? payload.pdf_verification_error
+          : "Maximum verification attempts reached.",
+    };
+
+    let query = supabaseAdmin
+      .from("ipo_import_queue")
+      .update({
+        raw_payload: updatedPayload,
+      })
+      .eq("id", row.id)
+      .eq("review_status", "pending")
+      .filter(
+        "raw_payload->>pdf_verification_status",
+        "eq",
+        expectedStatus
+      );
+
+    if (expectedStatus === "processing" && staleBefore) {
+      query = query.filter(
+        "raw_payload->>pdf_verification_started_at",
+        "lt",
+        staleBefore
+      );
+    }
+
+    const { error } = await query;
+
+    if (error) {
+      console.error(
+        "Unable to promote exhausted PDF record:",
+        row.company_name,
+        error.message
+      );
+    }
+  }
+}
+
 async function loadBatch(staleBefore: string) {
   const selectedColumns =
     "id, source_name, source_url, external_id, company_name, ipo_type, drhp_filed_date, detected_status, raw_payload, content_hash, review_status";
@@ -112,7 +212,7 @@ async function loadBatch(staleBefore: string) {
     };
   }
 
-  // Priority 2: Retry failed records below the attempt limit.
+  // Priority 2: Retry failed records.
   const { data: failedRows, error: failedError } =
     await supabaseAdmin
       .from("ipo_import_queue")
@@ -125,7 +225,7 @@ async function loadBatch(staleBefore: string) {
         "failed"
       )
       .order("created_at", { ascending: true })
-      .limit(50);
+      .limit(100);
 
   if (failedError) {
     throw new Error(
@@ -133,12 +233,16 @@ async function loadBatch(staleBefore: string) {
     );
   }
 
-  const retryableRows = (failedRows || [])
+  const failedRecords = (failedRows || []) as QueueRecord[];
+
+  await promoteExhaustedRows(failedRecords, "failed");
+
+  const retryableRows = failedRecords
     .filter((row) => {
       const payload = getPayload(row.raw_payload);
       return getAttemptCount(payload) < MAX_ATTEMPTS;
     })
-    .slice(0, BATCH_SIZE) as QueueRecord[];
+    .slice(0, BATCH_SIZE);
 
   if (retryableRows.length) {
     return {
@@ -147,7 +251,7 @@ async function loadBatch(staleBefore: string) {
     };
   }
 
-  // Priority 3: Recover records left in processing after a timeout.
+  // Priority 3: Recover stale processing records.
   const { data: staleRows, error: staleError } =
     await supabaseAdmin
       .from("ipo_import_queue")
@@ -165,7 +269,7 @@ async function loadBatch(staleBefore: string) {
         staleBefore
       )
       .order("created_at", { ascending: true })
-      .limit(50);
+      .limit(100);
 
   if (staleError) {
     throw new Error(
@@ -173,12 +277,20 @@ async function loadBatch(staleBefore: string) {
     );
   }
 
-  const recoverableRows = (staleRows || [])
+  const staleRecords = (staleRows || []) as QueueRecord[];
+
+  await promoteExhaustedRows(
+    staleRecords,
+    "processing",
+    staleBefore
+  );
+
+  const recoverableRows = staleRecords
     .filter((row) => {
       const payload = getPayload(row.raw_payload);
       return getAttemptCount(payload) < MAX_ATTEMPTS;
     })
-    .slice(0, BATCH_SIZE) as QueueRecord[];
+    .slice(0, BATCH_SIZE);
 
   if (recoverableRows.length) {
     return {
@@ -210,6 +322,8 @@ async function runVerification() {
           "No pending, retryable or stale SEBI PDF verification records were found.",
         batchSize: BATCH_SIZE,
         maxAttempts: MAX_ATTEMPTS,
+        automaticPublication: false,
+        automaticLinking: false,
       });
     }
 
@@ -217,12 +331,16 @@ async function runVerification() {
     let pdfFound = 0;
     let issuerMatched = 0;
     let classificationsUpdated = 0;
+    let verified = 0;
+    let needsReview = 0;
+    let retryScheduled = 0;
     let failed = 0;
     let skipped = 0;
 
     const results: Array<{
       company: string;
       status: string;
+      verifierStatus: string | null;
       attempts: number;
       pdfFound: boolean;
       issuerMatched: boolean;
@@ -236,7 +354,7 @@ async function runVerification() {
       const attemptNumber = previousAttempts + 1;
       const startedAt = new Date().toISOString();
 
-      // Claim the record and increment attempts exactly once.
+      // Atomically claim the record.
       let claimQuery = supabaseAdmin
         .from("ipo_import_queue")
         .update({
@@ -271,11 +389,8 @@ async function runVerification() {
         );
       }
 
-      // Protect against another worker claiming the same record.
-
-      const { data: claimed, error: claimError } = await claimQuery
-        .select("id")
-        .maybeSingle();
+      const { data: claimed, error: claimError } =
+        await claimQuery.select("id").maybeSingle();
 
       if (claimError) {
         failed++;
@@ -283,6 +398,7 @@ async function runVerification() {
         results.push({
           company: item.company_name,
           status: "unable_to_claim_record",
+          verifierStatus: null,
           attempts: previousAttempts,
           pdfFound: false,
           issuerMatched: false,
@@ -299,6 +415,7 @@ async function runVerification() {
         results.push({
           company: item.company_name,
           status: "already_claimed_or_updated",
+          verifierStatus: null,
           attempts: previousAttempts,
           pdfFound: false,
           issuerMatched: false,
@@ -325,41 +442,73 @@ async function runVerification() {
 
         let updated = 0;
 
-        // Save PDF evidence only when issuer identity matches.
+        // Save evidence only when issuer identity matches.
         if (result.pdfUrl && result.issuerMatch) {
           updated = await savePdfEvidence(item, result);
           classificationsUpdated += updated;
         }
 
-        const completedPayload = {
+        const fullyVerified = isFullyVerified(result);
+        const retryable = isRetryableResult(result.status);
+
+        let finalStatus: "verified" | "needs_review" | "failed";
+
+        if (fullyVerified) {
+          finalStatus = "verified";
+        } else if (retryable && attemptNumber < MAX_ATTEMPTS) {
+          finalStatus = "failed";
+        } else {
+          finalStatus = "needs_review";
+        }
+
+        const finishedAt = new Date().toISOString();
+
+        const resultPayload: Record<string, unknown> = {
+          status: result.status,
+          pdf_url: result.pdfUrl,
+          pdf_sha256: result.pdfHash,
+          issuer_match: result.issuerMatch,
+          document_type: result.documentType,
+          underlying_document_type:
+            result.underlyingDocumentType,
+          document_classification_status:
+            result.documentClassificationStatus,
+          issuer_identity_status: result.issuerIdentityStatus,
+          validation_status: result.validationStatus,
+          detected_ipo_type: result.ipoType,
+          signals: result.signals,
+        };
+
+        const finalPayload: Record<string, unknown> = {
           ...oldPayload,
-          pdf_verification_status: "completed",
+          pdf_verification_status: finalStatus,
           pdf_verification_started_at: startedAt,
-          pdf_verification_completed_at: new Date().toISOString(),
           pdf_verification_attempts: attemptNumber,
           pdf_verification_last_attempt_at: startedAt,
-          pdf_verification_result: {
-            status: result.status,
-            pdf_url: result.pdfUrl,
-            pdf_sha256: result.pdfHash,
-            issuer_match: result.issuerMatch,
-            document_type: result.documentType,
-            underlying_document_type:
-              result.underlyingDocumentType,
-            document_classification_status:
-              result.documentClassificationStatus,
-            issuer_identity_status: result.issuerIdentityStatus,
-            validation_status: result.validationStatus,
-            detected_ipo_type: result.ipoType,
-            signals: result.signals,
-          },
+          pdf_verification_result: resultPayload,
         };
+
+        if (finalStatus === "verified") {
+          finalPayload.pdf_verification_completed_at = finishedAt;
+          finalPayload.pdf_verification_verified_at = finishedAt;
+          delete finalPayload.pdf_verification_error;
+        } else if (finalStatus === "failed") {
+          finalPayload.pdf_verification_retryable = true;
+          finalPayload.pdf_verification_error =
+            `Retryable verification result: ${result.status}`;
+          retryScheduled++;
+        } else {
+          finalPayload.pdf_verification_needs_review_at = finishedAt;
+          finalPayload.pdf_verification_retryable = false;
+          finalPayload.pdf_verification_error =
+            `Manual review required: ${result.status}`;
+        }
 
         const { data: finished, error: finishError } =
           await supabaseAdmin
             .from("ipo_import_queue")
             .update({
-              raw_payload: completedPayload,
+              raw_payload: finalPayload,
             })
             .eq("id", item.id)
             .eq("review_status", "pending")
@@ -385,9 +534,16 @@ async function runVerification() {
 
         processed++;
 
+        if (finalStatus === "verified") {
+          verified++;
+        } else if (finalStatus === "needs_review") {
+          needsReview++;
+        }
+
         results.push({
           company: item.company_name,
-          status: result.status,
+          status: finalStatus,
+          verifierStatus: result.status,
           attempts: attemptNumber,
           pdfFound: Boolean(result.pdfUrl),
           issuerMatched: result.issuerMatch,
@@ -413,15 +569,24 @@ async function runVerification() {
             ? "needs_review"
             : "failed";
 
-        const failurePayload = {
+        const failurePayload: Record<string, unknown> = {
           ...oldPayload,
           pdf_verification_status: failureStatus,
           pdf_verification_started_at: startedAt,
-          pdf_verification_failed_at: new Date().toISOString(),
           pdf_verification_attempts: attemptNumber,
           pdf_verification_last_attempt_at: startedAt,
           pdf_verification_error: message.slice(0, 300),
+          pdf_verification_retryable:
+            failureStatus === "failed",
         };
+
+        if (failureStatus === "needs_review") {
+          failurePayload.pdf_verification_needs_review_at =
+            new Date().toISOString();
+          needsReview++;
+        } else {
+          retryScheduled++;
+        }
 
         const { error: failureUpdateError } =
           await supabaseAdmin
@@ -447,6 +612,7 @@ async function runVerification() {
         results.push({
           company: item.company_name,
           status: failureStatus,
+          verifierStatus: null,
           attempts: attemptNumber,
           pdfFound: false,
           issuerMatched: false,
@@ -457,18 +623,25 @@ async function runVerification() {
     }
 
     const message =
-      `Processed ${processed}; PDF found ${pdfFound}; ` +
-      `issuer matched ${issuerMatched}; evidence updated ${classificationsUpdated}; ` +
+      `Processed ${processed}; verified ${verified}; ` +
+      `needs review ${needsReview}; retry scheduled ${retryScheduled}; ` +
+      `PDF found ${pdfFound}; issuer matched ${issuerMatched}; ` +
+      `evidence updated ${classificationsUpdated}; ` +
       `failed ${failed}; skipped ${skipped}.`;
 
     await logResult(failed ? "failed" : "success", message);
 
     return json({
       success: true,
-      status: failed ? "partial_success" : "completed",
+      status: failed
+        ? "partial_success"
+        : "completed",
       batchSize: BATCH_SIZE,
       selected: queue.length,
       processed,
+      verified,
+      needsReview,
+      retryScheduled,
       pdfFound,
       issuerMatched,
       classificationsUpdated,

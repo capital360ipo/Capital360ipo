@@ -8,13 +8,14 @@ const SEBI_URL =
   "https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=3&smid=10";
 
 const HOSTS = new Set(["www.sebi.gov.in", "sebi.gov.in"]);
-const VERSION = "capital360ipo_pdf_verifier_v5";
+const VERSION = "capital360ipo_pdf_verifier_v6";
 const MAX_PAGE = 3 * 1024 * 1024;
 const MAX_PDF = 15 * 1024 * 1024;
 const MAX_CANDIDATES = 8;
 const MAX_SCAN = 45 * 1024 * 1024;
 
 export type IpoType = "SME" | "Mainboard";
+
 export type DocumentType =
   | "drhp"
   | "udrhp_i"
@@ -83,33 +84,47 @@ function parseDate(value: string): string | null {
   };
 
   const iso = value.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
+
   if (iso) {
     const d = new Date(Date.UTC(+iso[1], +iso[2] - 1, +iso[3]));
+
     if (
       d.getUTCFullYear() === +iso[1] &&
       d.getUTCMonth() + 1 === +iso[2] &&
       d.getUTCDate() === +iso[3]
-    ) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    ) {
+      return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    }
   }
 
   const a = value.match(
     /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{1,2}),?\s+(\d{4})\b/i
   );
+
   const b = value.match(
     /\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(\d{4})\b/i
   );
-  const m = a ? months[a[1].slice(0, 3).toLowerCase()]
-    : b ? months[b[2].slice(0, 3).toLowerCase()] : null;
+
+  const m = a
+    ? months[a[1].slice(0, 3).toLowerCase()]
+    : b
+      ? months[b[2].slice(0, 3).toLowerCase()]
+      : null;
+
   const day = a ? +a[2] : b ? +b[1] : 0;
   const year = a ? +a[3] : b ? +b[3] : 0;
+
   if (!m || day < 1 || day > 31 || !year) return null;
 
   const d = new Date(Date.UTC(year, +m - 1, day));
+
   if (
     d.getUTCFullYear() !== year ||
     d.getUTCMonth() + 1 !== +m ||
     d.getUTCDate() !== day
-  ) return null;
+  ) {
+    return null;
+  }
 
   return `${year}-${m}-${String(day).padStart(2, "0")}`;
 }
@@ -118,21 +133,34 @@ function classifyTitle(title: string): DocumentType | null {
   const t = title.replace(/\s+/g, " ").trim();
 
   if (/\b(corrigendum|addendum)\b/i.test(t)) return "addendum";
+
   if (
     /\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/i.test(t) ||
     /\bUDRHP\s*[-–]?\s*I\b/i.test(t)
-  ) return "udrhp_i";
-  if (/\bDRAFT\s+ABRIDGED\s+PROSPECTUS\b/i.test(t))
+  ) {
+    return "udrhp_i";
+  }
+
+  if (/\bDRAFT\s+ABRIDGED\s+PROSPECTUS\b/i.test(t)) {
     return "draft_abridged_prospectus";
+  }
+
   if (
     /\bDRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/i.test(t) ||
     /\bDRHP\b/i.test(t)
-  ) return "drhp";
+  ) {
+    return "drhp";
+  }
+
   if (
     /\bRED\s+HERRING\s+PROSPECTUS\b/i.test(t) ||
     /\bRHP\b/i.test(t)
-  ) return "rhp";
+  ) {
+    return "rhp";
+  }
+
   if (/\bPROSPECTUS\b/i.test(t)) return "prospectus";
+
   return null;
 }
 
@@ -151,23 +179,32 @@ function companyFromTitle(title: string): string {
 }
 
 function validDetail(url: URL) {
-  return url.protocol === "https:" &&
+  return (
+    url.protocol === "https:" &&
     HOSTS.has(url.hostname) &&
-    !url.username && !url.password && !url.port &&
-    url.pathname.startsWith("/filings/public-issues/");
+    !url.username &&
+    !url.password &&
+    !url.port &&
+    url.pathname.startsWith("/filings/public-issues/")
+  );
 }
 
 function validPdf(url: URL) {
   const p = url.pathname.toLowerCase();
-  return url.protocol === "https:" &&
+
+  return (
+    url.protocol === "https:" &&
     HOSTS.has(url.hostname) &&
-    !url.username && !url.password && !url.port &&
+    !url.username &&
+    !url.password &&
+    !url.port &&
     p.endsWith(".pdf") &&
     (
       p.startsWith("/sebi_data/attachdocs/") ||
       p.startsWith("/sebi_data/commondocs/") ||
       p.startsWith("/filings/public-issues/")
-    );
+    )
+  );
 }
 
 export function parseSebiFilings(html: string): Filing[] {
@@ -187,23 +224,30 @@ export function parseSebiFilings(html: string): Filing[] {
     for (const link of links) {
       const title = clean(link[2]);
       const documentType = classifyTitle(title);
+
       if (!documentType) continue;
 
       try {
         const url = new URL(link[1].replace(/&amp;/gi, "&"), SEBI_URL);
+
         if (!validDetail(url)) continue;
+
         const companyName = companyFromTitle(title);
         if (companyName.length < 3) continue;
 
         found.set(url.href, {
-          companyName, title, filingDate: date,
-          sourceUrl: url.href, documentType,
+          companyName,
+          title,
+          filingDate: date,
+          sourceUrl: url.href,
+          documentType,
         });
       } catch {
         // Ignore malformed external links.
       }
     }
   }
+
   return [...found.values()];
 }
 
@@ -213,8 +257,12 @@ async function saveRecord(
 ) {
   const { data, error } = await supabaseAdmin.rpc(
     "save_ipo_collection_record",
-    { p_queue: queue as never, p_evidence: evidence as never }
+    {
+      p_queue: queue as never,
+      p_evidence: evidence as never,
+    }
   );
+
   if (error) throw new Error(error.message);
 
   const result = data as {
@@ -224,8 +272,10 @@ async function saveRecord(
     evidence_inserted?: boolean;
   } | null;
 
-  if (!result?.success || !result.queue_id)
+  if (!result?.success || !result.queue_id) {
     throw new Error("Collection RPC returned an invalid result.");
+  }
+
   return result;
 }
 
@@ -233,6 +283,7 @@ function stageFor(type: DocumentType): string | null {
   if (type === "drhp") return "drhp_filed";
   if (type === "udrhp_i") return "udrhp_filed";
   if (type === "rhp") return "rhp_filed";
+
   return null;
 }
 
@@ -248,31 +299,49 @@ export async function collectSebiListings() {
     },
   });
 
-  if (!response.ok) throw new Error(`SEBI HTTP ${response.status}`);
+  if (!response.ok) {
+    throw new Error(`SEBI HTTP ${response.status}`);
+  }
+
   const size = Number(response.headers.get("content-length") || 0);
-  if (size > MAX_PAGE) throw new Error("SEBI page too large.");
+
+  if (size > MAX_PAGE) {
+    throw new Error("SEBI page too large.");
+  }
 
   const html = await response.text();
-  if (!html || html.length < 500 || html.length > MAX_PAGE)
+
+  if (!html || html.length < 500 || html.length > MAX_PAGE) {
     throw new Error("Invalid SEBI listing page.");
+  }
 
   const filings = parseSebiFilings(html);
-  if (!filings.length) throw new Error("No SEBI filing records parsed.");
+
+  if (!filings.length) {
+    throw new Error("No SEBI filing records parsed.");
+  }
 
   const batch = filings.slice(0, 50);
-  let inserted = 0, duplicates = 0, evidenceInserted = 0;
-  let evidenceDuplicates = 0, errors = 0, index = 0;
+
+  let inserted = 0;
+  let duplicates = 0;
+  let evidenceInserted = 0;
+  let evidenceDuplicates = 0;
+  let errors = 0;
+  let index = 0;
 
   async function worker() {
     while (true) {
       const i = index++;
       if (i >= batch.length) return;
+
       const filing = batch[i];
 
       try {
         const queueHash = hash(
           `SEBI|${filing.sourceUrl}|${filing.documentType}`
         );
+
         const collectedAt = new Date().toISOString();
 
         const queue = {
@@ -282,8 +351,11 @@ export async function collectSebiListings() {
           company_name: filing.companyName,
           ipo_type: null,
           drhp_filed_date:
-            filing.documentType === "drhp" ? filing.filingDate : null,
-          detected_status: stageFor(filing.documentType) || "document_detected",
+            filing.documentType === "drhp"
+              ? filing.filingDate
+              : null,
+          detected_status:
+            stageFor(filing.documentType) || "document_detected",
           raw_payload: {
             title: filing.title,
             filing_date: filing.filingDate,
@@ -319,33 +391,47 @@ export async function collectSebiListings() {
         };
 
         const result = await saveRecord(queue, evidence);
-        if (result.queue_inserted) inserted++; else duplicates++;
+
+        if (result.queue_inserted) inserted++;
+        else duplicates++;
+
         if (result.evidence_inserted) evidenceInserted++;
         else evidenceDuplicates++;
       } catch (error) {
         errors++;
-        console.error("SEBI filing save failed:", filing.companyName, error);
+
+        console.error(
+          "SEBI filing save failed:",
+          filing.companyName,
+          error
+        );
       }
     }
   }
 
   await Promise.all(
-    Array.from({ length: Math.min(8, batch.length) }, () => worker())
+    Array.from(
+      { length: Math.min(8, batch.length) },
+      () => worker()
+    )
   );
 
   return {
     success: errors === 0,
     detected: filings.length,
     processed: batch.length,
-    inserted, duplicates, evidenceInserted, evidenceDuplicates,
+    inserted,
+    duplicates,
+    evidenceInserted,
+    evidenceDuplicates,
     queueErrors: errors,
     remainingInListing: Math.max(0, filings.length - batch.length),
     documentCounts: {
       drhp: filings.filter(x => x.documentType === "drhp").length,
       udrhp: filings.filter(x => x.documentType === "udrhp_i").length,
       rhp: filings.filter(x => x.documentType === "rhp").length,
-      abridged: filings.filter(x =>
-        x.documentType === "draft_abridged_prospectus"
+      abridged: filings.filter(
+        x => x.documentType === "draft_abridged_prospectus"
       ).length,
       addendum: filings.filter(x => x.documentType === "addendum").length,
     },
@@ -354,51 +440,85 @@ export async function collectSebiListings() {
 
 function normalizeIssuer(value: string) {
   const ignored = new Set([
-    "limited", "ltd", "private", "pvt", "company", "co",
-    "incorporated", "inc", "corporation", "corp",
+    "limited",
+    "ltd",
+    "private",
+    "pvt",
+    "company",
+    "co",
+    "incorporated",
+    "inc",
+    "corporation",
+    "corp",
   ]);
-  return value.toLowerCase().replace(/&/g, " and ")
+
+  return value
+    .toLowerCase()
+    .replace(/&/g, " and ")
     .replace(/[^a-z0-9]+/g, " ")
     .split(/\s+/)
     .filter(x => x.length > 1 && !ignored.has(x))
-    .join(" ").trim();
+    .join(" ")
+    .trim();
 }
 
 function issuerMatches(company: string, text: string) {
   const expected = normalizeIssuer(company);
   const actual = ` ${normalizeIssuer(text)} `;
   const words = expected.split(" ").filter(Boolean);
-  return expected.length >= 8 && words.length >= 2 &&
-    actual.includes(` ${expected} `);
+
+  return (
+    expected.length >= 8 &&
+    words.length >= 2 &&
+    actual.includes(` ${expected} `)
+  );
 }
 
-function extractCandidates(html: string, detailUrl: URL): Candidate[] {
+function extractCandidates(
+  html: string,
+  detailUrl: URL
+): Candidate[] {
   const links = [
     ...html.matchAll(
       /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
     ),
   ];
+
   const found = new Map<string, Candidate>();
 
   for (const link of links) {
     try {
-      const url = new URL(link[1].replace(/&amp;/gi, "&"), detailUrl.href);
+      const url = new URL(
+        link[1].replace(/&amp;/gi, "&"),
+        detailUrl.href
+      );
+
       if (!validPdf(url)) continue;
+
       const pos = link.index ?? 0;
+
       const context = html.slice(
         Math.max(0, pos - 250),
         Math.min(html.length, pos + link[0].length + 400)
       );
-      found.set(url.href, { url: url.href, label: clean(`${link[2]} ${context}`) });
+
+      found.set(url.href, {
+        url: url.href,
+        label: clean(`${link[2]} ${context}`),
+      });
     } catch {
       // Ignore malformed links.
     }
   }
+
   return [...found.values()];
 }
 
 function classifyDocument(text: string) {
-  const opening = text.slice(0, 50000).replace(/\s+/g, " ").toUpperCase();
+  const opening = text
+    .slice(0, 50000)
+    .replace(/\s+/g, " ")
+    .toUpperCase();
 
   if (/\b(CORRIGENDUM|ADDENDUM)\b/.test(opening)) {
     return {
@@ -443,6 +563,7 @@ function classifyDocument(text: string) {
   }
 
   const unique = [...new Set(types)];
+
   if (unique.length !== 1) {
     return {
       type: null,
@@ -455,6 +576,7 @@ function classifyDocument(text: string) {
   }
 
   const type = unique[0];
+
   const underlying =
     type === "drhp" || type === "udrhp_i" || type === "rhp"
       ? type
@@ -472,24 +594,53 @@ function classifyIpoType(text: string): {
   type: IpoType | null;
   signals: string[];
 } {
-  const s = text.slice(0, 50000).replace(/\s+/g, " ").toUpperCase();
-  const sme = /\b(BSE\s+SME|NSE\s+EMERGE|SME\s+PLATFORM|SME\s+EXCHANGE)\b/.test(s);
+  const s = text
+    .slice(0, 50000)
+    .replace(/\s+/g, " ")
+    .toUpperCase();
+
+  const sme =
+    /\b(BSE\s+SME|NSE\s+EMERGE|SME\s+PLATFORM|SME\s+EXCHANGE)\b/.test(s);
+
   const main = /\b(MAIN\s+BOARD|MAINBOARD)\b/.test(s);
 
-  if (sme && main) return { type: null, signals: ["CONFLICTING_BOARD_SIGNALS"] };
-  if (sme) return { type: "SME", signals: ["SME_BOARD_SIGNAL"] };
-  if (main) return { type: "Mainboard", signals: ["MAINBOARD_SIGNAL"] };
-  return { type: null, signals: ["NO_EXPLICIT_BOARD_SIGNAL"] };
+  if (sme && main) {
+    return {
+      type: null,
+      signals: ["CONFLICTING_BOARD_SIGNALS"],
+    };
+  }
+
+  if (sme) {
+    return { type: "SME", signals: ["SME_BOARD_SIGNAL"] };
+  }
+
+  if (main) {
+    return {
+      type: "Mainboard",
+      signals: ["MAINBOARD_SIGNAL"],
+    };
+  }
+
+  return {
+    type: null,
+    signals: ["NO_EXPLICIT_BOARD_SIGNAL"],
+  };
 }
 
 function emptyResult(status: string): PdfResult {
   return {
-    status, pdfUrl: null, pdfHash: null, ipoType: null,
-    documentType: null, underlyingDocumentType: null,
+    status,
+    pdfUrl: null,
+    pdfHash: null,
+    ipoType: null,
+    documentType: null,
+    underlyingDocumentType: null,
     documentClassificationStatus: "unverified",
     issuerIdentityStatus: "unverified",
     validationStatus: "unverified",
-    signals: [], issuerMatch: false,
+    signals: [],
+    issuerMatch: false,
   };
 }
 
@@ -505,14 +656,25 @@ async function fetchPdf(candidate: Candidate) {
         Referer: "https://www.sebi.gov.in/",
       },
     });
+
     if (!response.ok) return null;
-    const size = Number(response.headers.get("content-length") || 0);
+
+    const size = Number(
+      response.headers.get("content-length") || 0
+    );
+
     if (size > MAX_PDF) return null;
+
     const buffer = Buffer.from(await response.arrayBuffer());
+
     if (
-      buffer.length < 8 || buffer.length > MAX_PDF ||
+      buffer.length < 8 ||
+      buffer.length > MAX_PDF ||
       buffer.subarray(0, 5).toString("ascii") !== "%PDF-"
-    ) return null;
+    ) {
+      return null;
+    }
+
     return buffer;
   } catch {
     return null;
@@ -525,7 +687,10 @@ export async function verifySebiFiling(
 ): Promise<PdfResult> {
   try {
     const detailUrl = new URL(filingUrl);
-    if (!validDetail(detailUrl)) return emptyResult("invalid_filing_url");
+
+    if (!validDetail(detailUrl)) {
+      return emptyResult("invalid_filing_url");
+    }
 
     const page = await fetch(detailUrl.href, {
       cache: "no-store",
@@ -538,29 +703,52 @@ export async function verifySebiFiling(
       },
     });
 
-    if (!page.ok) return emptyResult(`detail_page_http_${page.status}`);
-    const pageSize = Number(page.headers.get("content-length") || 0);
-    if (pageSize > MAX_PAGE) return emptyResult("detail_page_too_large");
+    if (!page.ok) {
+      return emptyResult(`detail_page_http_${page.status}`);
+    }
+
+    const pageSize = Number(
+      page.headers.get("content-length") || 0
+    );
+
+    if (pageSize > MAX_PAGE) {
+      return emptyResult("detail_page_too_large");
+    }
 
     const html = await page.text();
-    if (!html || html.length > MAX_PAGE) return emptyResult("invalid_detail_page");
+
+    if (!html || html.length > MAX_PAGE) {
+      return emptyResult("invalid_detail_page");
+    }
 
     const candidates = extractCandidates(html, detailUrl);
-    if (!candidates.length) return emptyResult("pdf_not_found");
-    if (candidates.length > MAX_CANDIDATES)
-      return emptyResult("too_many_pdf_candidates");
 
-    const matches: Array<{ candidate: Candidate; buffer: Buffer }> = [];
+    if (!candidates.length) {
+      return emptyResult("pdf_not_found");
+    }
+
+    if (candidates.length > MAX_CANDIDATES) {
+      return emptyResult("too_many_pdf_candidates");
+    }
+
+    const matches: Array<{
+      candidate: Candidate;
+      buffer: Buffer;
+    }> = [];
+
     let incomplete = false;
     let total = 0;
 
     for (const candidate of candidates) {
       const buffer = await fetchPdf(candidate);
+
       if (!buffer) {
         incomplete = true;
         continue;
       }
+
       total += buffer.length;
+
       if (total > MAX_SCAN) {
         incomplete = true;
         break;
@@ -568,8 +756,10 @@ export async function verifySebiFiling(
 
       try {
         const first = await pdfParse(buffer, { max: 1 });
-        if (issuerMatches(companyName, first.text || ""))
+
+        if (issuerMatches(companyName, first.text || "")) {
           matches.push({ candidate, buffer });
+        }
       } catch {
         incomplete = true;
       }
@@ -604,9 +794,13 @@ export async function verifySebiFiling(
     const selected = matches[0];
     const parsed = await pdfParse(selected.buffer);
     const text = (parsed.text || "").slice(0, 2_000_000);
-    if (!text.trim()) return emptyResult("pdf_text_empty");
+
+    if (!text.trim()) {
+      return emptyResult("pdf_text_empty");
+    }
 
     const first = await pdfParse(selected.buffer, { max: 1 });
+
     if (!issuerMatches(companyName, first.text || "")) {
       return {
         ...emptyResult("pdf_issuer_mismatch"),
@@ -628,7 +822,8 @@ export async function verifySebiFiling(
       underlyingDocumentType: doc.underlying,
       documentClassificationStatus: doc.status,
       issuerIdentityStatus: "verified",
-      validationStatus: doc.status === "verified" ? "valid" : "unverified",
+      validationStatus:
+        doc.status === "verified" ? "valid" : "unverified",
       signals: [
         "EXACT_ISSUER_PHRASE_FOUND_ON_FIRST_PAGE",
         "ONLY_ONE_PDF_MATCHED_ISSUER",
@@ -647,6 +842,7 @@ function stageForDocument(type: DocumentType): string | null {
   if (type === "drhp") return "drhp_filed";
   if (type === "udrhp_i") return "udrhp_filed";
   if (type === "rhp") return "rhp_filed";
+
   return null;
 }
 
@@ -667,6 +863,11 @@ export async function savePdfEvidence(
   result: PdfResult
 ): Promise<number> {
   if (!result.pdfUrl || !result.issuerMatch) return 0;
+
+  // This verifier is strictly for SEBI records.
+  if (queue.source_name !== "SEBI") {
+    throw new Error("SEBI verifier cannot process non-SEBI queue records.");
+  }
 
   const queuePayload = {
     source_name: queue.source_name,
@@ -703,20 +904,30 @@ export async function savePdfEvidence(
       classification_engine: VERSION,
       classification_signals: result.signals,
       document_type_detected: result.documentType,
-      underlying_document_type_detected: result.underlyingDocumentType,
+      underlying_document_type_detected:
+        result.underlyingDocumentType,
       issuer_match_verified: true,
     },
   };
 
   const { data, error: rpcError } = await supabaseAdmin.rpc(
     "save_ipo_collection_record",
-    { p_queue: queuePayload as never, p_evidence: evidencePayload as never }
+    {
+      p_queue: queuePayload as never,
+      p_evidence: evidencePayload as never,
+    }
   );
+
   if (rpcError) throw new Error(rpcError.message);
 
-  const rpc = data as { success?: boolean; queue_id?: string } | null;
-  if (!rpc?.success || !rpc.queue_id)
+  const rpc = data as {
+    success?: boolean;
+    queue_id?: string;
+  } | null;
+
+  if (!rpc?.success || !rpc.queue_id) {
     throw new Error("PDF evidence RPC did not return queue ID.");
+  }
 
   const { data: evidenceRows, error } = await supabaseAdmin
     .from("ipo_source_evidence")
@@ -728,11 +939,13 @@ export async function savePdfEvidence(
   if (error) throw new Error(error.message);
 
   let updated = 0;
-  for (const row of evidenceRows || []) {
-    const metadata = row.metadata && typeof row.metadata === "object"
-      ? row.metadata as Record<string, unknown> : {};
 
-    // Never upgrade a pre-v5 evidence record through this code path.
+  for (const row of evidenceRows || []) {
+    const metadata =
+      row.metadata && typeof row.metadata === "object"
+        ? row.metadata as Record<string, unknown>
+        : {};
+
     if (metadata.classification_engine !== VERSION) continue;
 
     const { error: updateError } = await supabaseAdmin
@@ -740,7 +953,8 @@ export async function savePdfEvidence(
       .update({
         document_type: result.documentType,
         underlying_document_type: result.underlyingDocumentType,
-        document_classification_status: result.documentClassificationStatus,
+        document_classification_status:
+          result.documentClassificationStatus,
         issuer_identity_status: result.issuerIdentityStatus,
         detected_ipo_type: result.ipoType,
         validation_status: result.validationStatus,
@@ -755,6 +969,7 @@ export async function savePdfEvidence(
       .eq("content_hash", evidenceHash);
 
     if (updateError) throw new Error(updateError.message);
+
     updated++;
   }
 
@@ -772,7 +987,7 @@ export async function savePdfEvidence(
         queue.raw_payload &&
         typeof queue.raw_payload === "object" &&
         !Array.isArray(queue.raw_payload)
-          ? (queue.raw_payload as Record<string, unknown>)
+          ? queue.raw_payload as Record<string, unknown>
           : {};
 
       const filingDate =
@@ -791,33 +1006,88 @@ export async function savePdfEvidence(
           .eq("validation_status", "valid")
           .limit(1);
 
-      if (evidenceReadError) throw new Error(evidenceReadError.message);
+      if (evidenceReadError) {
+        throw new Error(evidenceReadError.message);
+      }
 
       const evidenceIds = (savedEvidence || []).map(x => x.id);
+
       if (evidenceIds.length) {
-        const { error: assessmentError } = await supabaseAdmin
-          .from("ipo_lifecycle_assessments")
-          .upsert(
-            {
+        const assessmentPayload = {
+          evidence_ids: evidenceIds,
+          effective_date: filingDate,
+          source_summary:
+            `SEBI ${result.documentType.toUpperCase()} PDF verified; issuer matched.`,
+          assessment_notes:
+            `Verifier ${VERSION}. No automatic publication or IPO linking.`,
+          assessed_at: new Date().toISOString(),
+        };
+
+        const { data: existing, error: existingError } =
+          await supabaseAdmin
+            .from("ipo_lifecycle_assessments")
+            .select("id, assessment_status")
+            .eq("queue_id", rpc.queue_id)
+            .eq("lifecycle_stage", stage)
+            .maybeSingle();
+
+        if (existingError) {
+          throw new Error(existingError.message);
+        }
+
+        if (existing) {
+          // Only pending assessments may be upgraded.
+          // Existing verified, rejected and conflict decisions are preserved.
+          if (existing.assessment_status === "pending") {
+            const { error: updateError } = await supabaseAdmin
+              .from("ipo_lifecycle_assessments")
+              .update({
+                ...assessmentPayload,
+                assessment_status: "verified",
+                identity_match_status: "matched",
+              })
+              .eq("id", existing.id)
+              .eq("assessment_status", "pending");
+
+            if (updateError) {
+              throw new Error(updateError.message);
+            }
+          }
+        } else {
+          const { error: insertError } = await supabaseAdmin
+            .from("ipo_lifecycle_assessments")
+            .insert({
               queue_id: rpc.queue_id,
-              candidate_id: null,
               lifecycle_stage: stage,
               assessment_status: "verified",
               identity_match_status: "matched",
               confidence_score: null,
-              evidence_ids: evidenceIds,
-              effective_date: filingDate,
-              source_summary: `SEBI ${result.documentType.toUpperCase()} PDF verified; issuer matched.`,
-              assessment_notes: `Verifier ${VERSION}. No automatic publication or IPO linking.`,
-              assessed_at: new Date().toISOString(),
-            },
-            {
-              onConflict: "queue_id,lifecycle_stage",
-              ignoreDuplicates: true,
-            }
-          );
+              candidate_id: null,
+              ...assessmentPayload,
+            });
 
-        if (assessmentError) throw new Error(assessmentError.message);
+          // Handle a concurrent insert without overwriting a final decision.
+          if (insertError) {
+            if (insertError.code !== "23505") {
+              throw new Error(insertError.message);
+            }
+
+            const { error: retryUpdateError } = await supabaseAdmin
+              .from("ipo_lifecycle_assessments")
+              .update({
+                ...assessmentPayload,
+                assessment_status: "verified",
+                identity_match_status: "matched",
+              })
+              .eq("queue_id", rpc.queue_id)
+              .eq("lifecycle_stage", stage)
+              .eq("assessment_status", "pending");
+
+            if (retryUpdateError) {
+              throw new Error(retryUpdateError.message);
+            }
+          }
+        }
       }
     }
   }
@@ -830,7 +1100,9 @@ export async function savePdfEvidence(
       .eq("review_status", "pending")
       .is("ipo_type", null);
 
-    if (queueUpdateError) throw new Error(queueUpdateError.message);
+    if (queueUpdateError) {
+      throw new Error(queueUpdateError.message);
+    }
   }
 
   return updated;

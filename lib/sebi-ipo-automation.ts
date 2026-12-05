@@ -8,7 +8,7 @@ const SEBI_URL =
   "https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=3&smid=10";
 
 const HOSTS = new Set(["www.sebi.gov.in", "sebi.gov.in"]);
-const VERSION = "capital360ipo_pdf_verifier_v6";
+const VERSION = "capital360ipo_pdf_verifier_v7";
 const MAX_PAGE = 3 * 1024 * 1024;
 const MAX_PDF = 15 * 1024 * 1024;
 const MAX_CANDIDATES = 8;
@@ -136,7 +136,7 @@ function classifyTitle(title: string): DocumentType | null {
 
   if (
     /\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/i.test(t) ||
-    /\bUDRHP\s*[-–]?\s*I\b/i.test(t)
+    /\bUDRHP\s*[-–_]?\s*I\b/i.test(t)
   ) {
     return "udrhp_i";
   }
@@ -514,7 +514,24 @@ function extractCandidates(
   return [...found.values()];
 }
 
-function classifyDocument(text: string) {
+/**
+ * Document classification rules:
+ *
+ * 1. UDRHP-I + Draft Abridged Prospectus is a known
+ *    parent-document / abridged-document relationship.
+ * 2. In that exact combination, the primary document type
+ *    is draft_abridged_prospectus and the underlying type
+ *    is udrhp_i.
+ * 3. Other multiple document-type combinations remain ambiguous.
+ * 4. A standalone Draft Abridged Prospectus can be classified
+ *    as such, but it does not create a lifecycle stage by itself.
+ */
+function classifyDocument(text: string): {
+  type: DocumentType | null;
+  underlying: UnderlyingDocumentType | null;
+  status: "verified" | "ambiguous";
+  signals: string[];
+} {
   const opening = text
     .slice(0, 50000)
     .replace(/\s+/g, " ")
@@ -522,70 +539,110 @@ function classifyDocument(text: string) {
 
   if (/\b(CORRIGENDUM|ADDENDUM)\b/.test(opening)) {
     return {
-      type: "addendum" as DocumentType,
+      type: "addendum",
       underlying: null,
-      status: "ambiguous" as const,
+      status: "ambiguous",
       signals: ["ADDENDUM_OR_CORRIGENDUM_SIGNAL"],
     };
   }
 
-  const types: DocumentType[] = [];
+  const hasUdrhp =
+    /\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) ||
+    /\bUDRHP[\s_-]*I\b/.test(opening);
+
+  const hasAbridged =
+    /\bDRAFT\s+ABRIDGED\s+PROSPECTUS\b/.test(opening);
+
+  const hasDrhp =
+    /\bDRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
+    !/\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening);
+
+  const hasRhp =
+    /\bRED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
+    !/\bDRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
+    !/\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening);
+
   const signals: string[] = [];
 
-  if (
-    /\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) ||
-    /\bUDRHP\s*[-–]?\s*I\b/.test(opening)
-  ) {
-    types.push("udrhp_i");
+  if (hasUdrhp) {
     signals.push("UDRHP_I_EXPLICIT_HEADING");
   }
 
-  if (/\bDRAFT\s+ABRIDGED\s+PROSPECTUS\b/.test(opening)) {
-    types.push("draft_abridged_prospectus");
+  if (hasAbridged) {
     signals.push("DRAFT_ABRIDGED_PROSPECTUS_EXPLICIT_HEADING");
   }
 
-  if (
-    /\bDRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
-    !/\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening)
-  ) {
-    types.push("drhp");
+  if (hasDrhp) {
     signals.push("DRHP_EXPLICIT_HEADING");
   }
 
-  if (
-    /\bRED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
-    !/\bDRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
-    !/\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening)
-  ) {
-    types.push("rhp");
+  if (hasRhp) {
     signals.push("RHP_EXPLICIT_HEADING");
   }
 
+  // Recognized parent/abridged relationship.
+  if (hasUdrhp && hasAbridged && !hasDrhp && !hasRhp) {
+    return {
+      type: "draft_abridged_prospectus",
+      underlying: "udrhp_i",
+      status: "verified",
+      signals: [
+        ...signals,
+        "RECOGNIZED_UDRHP_I_ABRIDGED_PROSPECTUS_RELATIONSHIP",
+        "PRIMARY_DOCUMENT_DRAFT_ABRIDGED_PROSPECTUS",
+        "UNDERLYING_DOCUMENT_UDRHP_I",
+      ],
+    };
+  }
+
+  // Standalone Draft Abridged Prospectus.
+  if (
+    hasAbridged &&
+    !hasUdrhp &&
+    !hasDrhp &&
+    !hasRhp
+  ) {
+    return {
+      type: "draft_abridged_prospectus",
+      underlying: null,
+      status: "verified",
+      signals: [
+        ...signals,
+        "STANDALONE_DRAFT_ABRIDGED_PROSPECTUS",
+      ],
+    };
+  }
+
+  const types: DocumentType[] = [];
+
+  if (hasUdrhp) types.push("udrhp_i");
+  if (hasDrhp) types.push("drhp");
+  if (hasRhp) types.push("rhp");
+
   const unique = [...new Set(types)];
 
-  if (unique.length !== 1) {
+  if (unique.length !== 1 || hasAbridged) {
     return {
       type: null,
       underlying: null,
-      status: "ambiguous" as const,
-      signals: unique.length
-        ? [...signals, "MULTIPLE_DOCUMENT_TYPES"]
+      status: "ambiguous",
+      signals: unique.length || hasAbridged
+        ? [...signals, "MULTIPLE_OR_UNRELATED_DOCUMENT_TYPES"]
         : ["NO_UNAMBIGUOUS_DOCUMENT_HEADING"],
     };
   }
 
   const type = unique[0];
 
-  const underlying =
+  const underlying: UnderlyingDocumentType =
     type === "drhp" || type === "udrhp_i" || type === "rhp"
       ? type
-      : null;
+      : "other";
 
   return {
     type,
     underlying,
-    status: "verified" as const,
+    status: "verified",
     signals,
   };
 }
@@ -838,9 +895,21 @@ export async function verifySebiFiling(
   }
 }
 
-function stageForDocument(type: DocumentType): string | null {
+function stageForVerifiedDocument(
+  type: DocumentType,
+  underlying: UnderlyingDocumentType | null
+): string | null {
   if (type === "drhp") return "drhp_filed";
+
   if (type === "udrhp_i") return "udrhp_filed";
+
+  if (
+    type === "draft_abridged_prospectus" &&
+    underlying === "udrhp_i"
+  ) {
+    return "udrhp_filed";
+  }
+
   if (type === "rhp") return "rhp_filed";
 
   return null;
@@ -882,8 +951,10 @@ export async function savePdfEvidence(
     review_status: queue.review_status,
   };
 
+  // The document type is included in the hash so v7 classification
+  // creates a new evidence record instead of overwriting v6 evidence.
   const evidenceHash = hash(
-    `SEBI|${result.documentType || "ambiguous"}|${result.pdfUrl}|${result.pdfHash || "nohash"}`
+    `SEBI|${result.documentType || "ambiguous"}|${result.underlyingDocumentType || "no-underlying"}|${result.pdfUrl}|${result.pdfHash || "nohash"}`
   );
 
   const evidencePayload = {
@@ -973,14 +1044,18 @@ export async function savePdfEvidence(
     updated++;
   }
 
-  // Only fully verified DRHP/UDRHP/RHP documents create assessments.
+  // Only fully verified documents with a recognized lifecycle
+  // relationship create or upgrade lifecycle assessments.
   if (
     result.documentClassificationStatus === "verified" &&
     result.issuerIdentityStatus === "verified" &&
     result.validationStatus === "valid" &&
     result.documentType
   ) {
-    const stage = stageForDocument(result.documentType);
+    const stage = stageForVerifiedDocument(
+      result.documentType,
+      result.underlyingDocumentType
+    );
 
     if (stage) {
       const rawPayload =
@@ -1013,11 +1088,17 @@ export async function savePdfEvidence(
       const evidenceIds = (savedEvidence || []).map(x => x.id);
 
       if (evidenceIds.length) {
+        const sourceDescription =
+          result.documentType === "draft_abridged_prospectus" &&
+          result.underlyingDocumentType === "udrhp_i"
+            ? "SEBI Draft Abridged Prospectus relating to UDRHP-I"
+            : `SEBI ${result.documentType.toUpperCase()} PDF`;
+
         const assessmentPayload = {
           evidence_ids: evidenceIds,
           effective_date: filingDate,
           source_summary:
-            `SEBI ${result.documentType.toUpperCase()} PDF verified; issuer matched.`,
+            `${sourceDescription} verified; issuer matched.`,
           assessment_notes:
             `Verifier ${VERSION}. No automatic publication or IPO linking.`,
           assessed_at: new Date().toISOString(),

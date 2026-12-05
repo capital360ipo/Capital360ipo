@@ -272,11 +272,6 @@ async function runVerification() {
       }
 
       // Protect against another worker claiming the same record.
-      claimQuery = claimQuery.filter(
-        "raw_payload->>pdf_verification_attempts",
-        "eq",
-        String(previousAttempts)
-      );
 
       const { data: claimed, error: claimError } = await claimQuery
         .select("id")

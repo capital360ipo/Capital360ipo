@@ -8,7 +8,7 @@ const SEBI_URL =
   "https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=3&smid=10";
 
 const HOSTS = new Set(["www.sebi.gov.in", "sebi.gov.in"]);
-const VERSION = "capital360ipo_pdf_verifier_v7";
+const VERSION = "capital360ipo_pdf_verifier_v8";
 const MAX_PAGE = 3 * 1024 * 1024;
 const MAX_PDF = 15 * 1024 * 1024;
 const MAX_CANDIDATES = 8;
@@ -517,14 +517,16 @@ function extractCandidates(
 /**
  * Document classification rules:
  *
- * 1. UDRHP-I + Draft Abridged Prospectus is a known
+ * 1. UDRHP-I + Draft Abridged Prospectus is a recognized
  *    parent-document / abridged-document relationship.
- * 2. In that exact combination, the primary document type
- *    is draft_abridged_prospectus and the underlying type
- *    is udrhp_i.
- * 3. Other multiple document-type combinations remain ambiguous.
- * 4. A standalone Draft Abridged Prospectus can be classified
- *    as such, but it does not create a lifecycle stage by itself.
+ * 2. Draft Abridged Prospectus + DRHP is also recognized
+ *    when there is no UDRHP-I or RHP signal.
+ * 3. In both recognized combinations, the primary document
+ *    type is draft_abridged_prospectus.
+ * 4. The underlying document type determines the lifecycle stage.
+ * 5. Other conflicting document-type combinations remain ambiguous.
+ * 6. A standalone Draft Abridged Prospectus does not create
+ *    a lifecycle stage by itself.
  */
 function classifyDocument(text: string): {
   type: DocumentType | null;
@@ -580,7 +582,7 @@ function classifyDocument(text: string): {
     signals.push("RHP_EXPLICIT_HEADING");
   }
 
-  // Recognized parent/abridged relationship.
+  // Recognized UDRHP-I + Draft Abridged Prospectus relationship.
   if (hasUdrhp && hasAbridged && !hasDrhp && !hasRhp) {
     return {
       type: "draft_abridged_prospectus",
@@ -591,6 +593,22 @@ function classifyDocument(text: string): {
         "RECOGNIZED_UDRHP_I_ABRIDGED_PROSPECTUS_RELATIONSHIP",
         "PRIMARY_DOCUMENT_DRAFT_ABRIDGED_PROSPECTUS",
         "UNDERLYING_DOCUMENT_UDRHP_I",
+      ],
+    };
+  }
+
+  // Recognized DRHP + Draft Abridged Prospectus relationship.
+  // Do not apply this rule if UDRHP-I or RHP is also detected.
+  if (hasAbridged && hasDrhp && !hasUdrhp && !hasRhp) {
+    return {
+      type: "draft_abridged_prospectus",
+      underlying: "drhp",
+      status: "verified",
+      signals: [
+        ...signals,
+        "RECOGNIZED_DRHP_ABRIDGED_PROSPECTUS_RELATIONSHIP",
+        "PRIMARY_DOCUMENT_DRAFT_ABRIDGED_PROSPECTUS",
+        "UNDERLYING_DOCUMENT_DRHP",
       ],
     };
   }
@@ -910,6 +928,13 @@ function stageForVerifiedDocument(
     return "udrhp_filed";
   }
 
+  if (
+    type === "draft_abridged_prospectus" &&
+    underlying === "drhp"
+  ) {
+    return "drhp_filed";
+  }
+
   if (type === "rhp") return "rhp_filed";
 
   return null;
@@ -951,8 +976,8 @@ export async function savePdfEvidence(
     review_status: queue.review_status,
   };
 
-  // The document type is included in the hash so v7 classification
-  // creates a new evidence record instead of overwriting v6 evidence.
+  // The document type is included in the hash so v8 classification
+  // creates a new evidence record instead of overwriting older evidence.
   const evidenceHash = hash(
     `SEBI|${result.documentType || "ambiguous"}|${result.underlyingDocumentType || "no-underlying"}|${result.pdfUrl}|${result.pdfHash || "nohash"}`
   );
@@ -1088,11 +1113,22 @@ export async function savePdfEvidence(
       const evidenceIds = (savedEvidence || []).map(x => x.id);
 
       if (evidenceIds.length) {
-        const sourceDescription =
+        let sourceDescription =
+          `SEBI ${result.documentType.toUpperCase()} PDF`;
+
+        if (
           result.documentType === "draft_abridged_prospectus" &&
           result.underlyingDocumentType === "udrhp_i"
-            ? "SEBI Draft Abridged Prospectus relating to UDRHP-I"
-            : `SEBI ${result.documentType.toUpperCase()} PDF`;
+        ) {
+          sourceDescription =
+            "SEBI Draft Abridged Prospectus relating to UDRHP-I";
+        } else if (
+          result.documentType === "draft_abridged_prospectus" &&
+          result.underlyingDocumentType === "drhp"
+        ) {
+          sourceDescription =
+            "SEBI Draft Abridged Prospectus relating to DRHP";
+        }
 
         const assessmentPayload = {
           evidence_ids: evidenceIds,
@@ -1187,4 +1223,4 @@ export async function savePdfEvidence(
   }
 
   return updated;
-}
+    }

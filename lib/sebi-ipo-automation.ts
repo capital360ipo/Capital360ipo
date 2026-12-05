@@ -515,12 +515,133 @@ function extractCandidates(
   return [...found.values()];
 }
 
+
 function classifyDocument(text: string): {
   type: DocumentType | null;
   underlying: UnderlyingDocumentType | null;
   status: "verified" | "ambiguous";
   signals: string[];
 } {
+  const opening = text
+    .slice(0, 50000)
+    .replace(/\s+/g, " ")
+    .toUpperCase();
+
+  if (/\b(CORRIGENDUM|ADDENDUM)\b/.test(opening)) {
+    return {
+      type: "addendum",
+      underlying: null,
+      status: "ambiguous",
+      signals: ["ADDENDUM_OR_CORRIGENDUM_SIGNAL"],
+    };
+  }
+
+  const hasUdrhp =
+    /\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) ||
+    /\bUDRHP[\s_-]*I\b/.test(opening);
+
+  const hasAbridged =
+    /\bDRAFT\s+ABRIDGED\s+PROSPECTUS\b/.test(opening);
+
+  const hasDrhp =
+    /\bDRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
+    !/\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening);
+
+  const hasRhp =
+    /\bRED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
+    !/\bDRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) &&
+    !/\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening);
+
+  const signals: string[] = [];
+
+  if (hasUdrhp) signals.push("UDRHP_I_EXPLICIT_HEADING");
+  if (hasAbridged) signals.push("DRAFT_ABRIDGED_PROSPECTUS_EXPLICIT_HEADING");
+  if (hasDrhp) signals.push("DRHP_EXPLICIT_HEADING");
+  if (hasRhp) signals.push("RHP_EXPLICIT_HEADING");
+
+  if (hasUdrhp && hasAbridged && !hasDrhp && !hasRhp) {
+    return {
+      type: "draft_abridged_prospectus",
+      underlying: "udrhp_i",
+      status: "verified",
+      signals: [
+        ...signals,
+        "RECOGNIZED_UDRHP_I_ABRIDGED_PROSPECTUS_RELATIONSHIP",
+        "PRIMARY_DOCUMENT_DRAFT_ABRIDGED_PROSPECTUS",
+        "UNDERLYING_DOCUMENT_UDRHP_I",
+      ],
+    };
+  }
+
+  if (hasAbridged && hasDrhp && !hasUdrhp && !hasRhp) {
+    return {
+      type: "draft_abridged_prospectus",
+      underlying: "drhp",
+      status: "verified",
+      signals: [
+        ...signals,
+        "RECOGNIZED_DRHP_ABRIDGED_PROSPECTUS_RELATIONSHIP",
+        "PRIMARY_DOCUMENT_DRAFT_ABRIDGED_PROSPECTUS",
+        "UNDERLYING_DOCUMENT_DRHP",
+      ],
+    };
+  }
+
+  if (hasAbridged && !hasUdrhp && !hasDrhp && !hasRhp) {
+    return {
+      type: "draft_abridged_prospectus",
+      underlying: null,
+      status: "verified",
+      signals: [
+        ...signals,
+        "STANDALONE_DRAFT_ABRIDGED_PROSPECTUS",
+      ],
+    };
+  }
+
+  const types: DocumentType[] = [];
+
+  if (hasUdrhp) types.push("udrhp_i");
+  if (hasDrhp) types.push("drhp");
+  if (hasRhp) types.push("rhp");
+
+  const unique = [...new Set(types)];
+
+  if (unique.length !== 1 || hasAbridged) {
+    return {
+      type: null,
+      underlying: null,
+      status: "ambiguous",
+      signals: unique.length || hasAbridged
+        ? [...signals, "MULTIPLE_OR_UNRELATED_DOCUMENT_TYPES"]
+        : ["NO_UNAMBIGUOUS_DOCUMENT_HEADING"],
+    };
+  }
+
+  const type = unique[0];
+
+  if (!type) {
+    return {
+      type: null,
+      underlying: null,
+      status: "ambiguous",
+      signals: ["NO_UNAMBIGUOUS_DOCUMENT_HEADING"],
+    };
+  }
+
+  const underlying: UnderlyingDocumentType =
+    type === "drhp" || type === "udrhp_i" || type === "rhp"
+      ? type
+      : "other";
+
+  return {
+    type,
+    underlying,
+    status: "verified",
+    signals,
+  };
+}
+{
   const opening = text
     .slice(0, 50000)
     .replace(/\s+/g, " ")

@@ -1,3 +1,4 @@
+
 import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -48,7 +49,7 @@ async function runCollection() {
     const collection = await collectSebiListings();
 
     const message = [
-      `SEBI collection completed.`,
+      "SEBI collection completed.",
       `Detected: ${collection.detected}.`,
       `Processed: ${collection.processed}.`,
       `Inserted: ${collection.inserted}.`,
@@ -59,22 +60,28 @@ async function runCollection() {
       `Remaining in listing: ${collection.remainingInListing}.`,
     ].join(" ");
 
-    await logResult("success", message);
+    await logResult(
+      collection.success ? "success" : "failed",
+      message
+    );
 
-    return json({
-      success: collection.success,
-      status: collection.success ? "success" : "failed",
-      collection,
-      pdfVerification: {
-        status: "not_started",
-        message:
-          "Run the separate PDF Verification control to process pending records.",
+    return json(
+      {
+        success: collection.success,
+        status: collection.success ? "success" : "failed",
+        collection,
+        pdfVerification: {
+          status: "not_started",
+          message:
+            "Run the separate PDF Verification control to process pending records.",
+        },
+        automaticLinking: false,
+        automaticVerification: false,
+        automaticPublication: false,
+        review_status: "pending",
       },
-      automaticLinking: false,
-      automaticVerification: false,
-      automaticPublication: false,
-      review_status: "pending",
-    }, collection.success ? 200 : 502);
+      collection.success ? 200 : 502
+    );
   } catch (error) {
     const message =
       error instanceof Error
@@ -83,7 +90,7 @@ async function runCollection() {
 
     console.error("SEBI listing collection failed:", message);
 
-    await logResult(collection.success ? "success" : "failed", message);
+    await logResult("failed", message);
 
     return json(
       {

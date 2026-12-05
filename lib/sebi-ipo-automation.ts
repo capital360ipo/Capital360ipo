@@ -1,4 +1,3 @@
-
 import "server-only";
 
 import { createHash } from "crypto";
@@ -15,12 +14,6 @@ const MAX_PDF_CANDIDATES = 8;
 const MAX_PDF_SCAN_TOTAL = 45 * 1024 * 1024;
 
 const VERIFIER_VERSION = "capital360ipo_pdf_verifier_v4";
-
-const AUTOMATED_VERIFIER_VERSIONS = new Set([
-  "capital360ipo_pdf_verifier_v1",
-  "capital360ipo_pdf_verifier_v2",
-  "capital360ipo_pdf_verifier_v3",
-]);
 
 const SEBI_SAVE_CONCURRENCY = 8;
 const SEBI_COLLECTION_LIMIT = 50;
@@ -48,6 +41,7 @@ export type Filing = {
   title: string;
   filingDate: string;
   sourceUrl: string;
+  documentType: DocumentType;
 };
 
 export type PdfResult = {
@@ -145,30 +139,60 @@ function parseDate(value: string): string | null {
   return `${year}-${month}-${String(day).padStart(2, "0")}`;
 }
 
+function classifyListingTitle(title: string): DocumentType | null {
+  const text = title.replace(/\s+/g, " ").trim();
+
+  if (/\b(?:corrigendum|addendum)\b/i.test(text)) {
+    return "addendum";
+  }
+
+  if (
+    /\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/i.test(text) ||
+    /\bUDRHP\s*[-–]?\s*I\b/i.test(text)
+  ) {
+    return "udrhp_i";
+  }
+
+  if (/\bDRAFT\s+ABRIDGED\s+PROSPECTUS\b/i.test(text)) {
+    return "draft_abridged_prospectus";
+  }
+
+  if (
+    /\bDRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/i.test(text) ||
+    /\bDRHP\b/i.test(text)
+  ) {
+    return "drhp";
+  }
+
+  if (
+    /\bRED\s+HERRING\s+PROSPECTUS\b/i.test(text) ||
+    /\bRHP\b/i.test(text)
+  ) {
+    return "rhp";
+  }
+
+  if (/\bPROSPECTUS\b/i.test(text)) {
+    return "prospectus";
+  }
+
+  return null;
+}
+
 function extractCompanyName(title: string): string {
   return cleanText(title)
+    .replace(
+      /\s*[-–—:]\s*(?:corrigendum|addendum).*$/i,
+      ""
+    )
     .replace(
       /\s*[-–—:]\s*(?:draft\s+)?(?:abridged\s+)?(?:red\s+)?(?:herring\s+)?prospectus\b[\s\S]*$/i,
       ""
     )
     .replace(
-      /\s*[\[(]?\s*(?:U?DRHP|RHP)(?:[-\s]*I{1,3})?\s*[\])]?(?:\s*advertisement)?[\s\S]*$/i,
+      /\s*[\[(]?\s*(?:UDRHP|DRHP|RHP)(?:[-\s]*I{1,3})?\s*[\])]?(?:\s*advertisement)?[\s\S]*$/i,
       ""
     )
-    .replace(/\s*[-–—:]\s*(?:addendum|corrigendum).*$/i, "")
     .trim();
-}
-
-function validFilingRow(row: string, title: string): boolean {
-  const text = `${row} ${title}`;
-
-  if (/\b(?:addendum|corrigendum)\b/i.test(text)) return false;
-
-  return (
-    /\b(?:U?DRHP)\b/i.test(text) ||
-    /\bDraft\s+Abridged\s+Prospectus\b/i.test(text) ||
-    /\bDraft\s+Red\s+Herring\s+Prospectus\b/i.test(text)
-  );
 }
 
 function validDetailUrl(url: URL): boolean {
@@ -218,8 +242,9 @@ export function parseSebiFilings(html: string): Filing[] {
 
     for (const link of links) {
       const title = cleanText(link[2]);
+      const documentType = classifyListingTitle(title);
 
-      if (!validFilingRow(rowText, title)) continue;
+      if (!documentType) continue;
 
       try {
         const url = new URL(
@@ -238,6 +263,7 @@ export function parseSebiFilings(html: string): Filing[] {
           title,
           filingDate,
           sourceUrl: url.href,
+          documentType,
         });
       } catch {
         continue;
@@ -276,10 +302,45 @@ async function saveRecord(
   return result;
 }
 
+function getFilingEvidenceType(type: DocumentType): string {
+  switch (type) {
+    case "drhp":
+      return "drhp_filing_listing";
+    case "udrhp_i":
+      return "udrhp_filing_listing";
+    case "rhp":
+      return "rhp_filing_listing";
+    case "draft_abridged_prospectus":
+      return "drhp_filing_listing";
+    case "addendum":
+      return "rhp_filing_listing";
+    case "prospectus":
+      return "rhp_filing_listing";
+    default:
+      return "drhp_filing_listing";
+  }
+}
+
+function getDetectedStatus(type: DocumentType): string {
+  switch (type) {
+    case "drhp":
+    case "draft_abridged_prospectus":
+      return "drhp_filed";
+    case "udrhp_i":
+      return "udrhp_filed";
+    case "rhp":
+    case "addendum":
+    case "prospectus":
+      return "rhp_filed";
+    default:
+      return "drhp_filed";
+  }
+}
+
 /**
  * STAGE 1
- * Collect SEBI listing records only.
- * PDF verification is performed separately.
+ * Collect official SEBI filing entries.
+ * No automatic verification, linking or publication.
  */
 export async function collectSebiListings() {
   const response = await fetch(SEBI_URL, {
@@ -287,7 +348,7 @@ export async function collectSebiListings() {
     redirect: "error",
     signal: AbortSignal.timeout(10000),
     headers: {
-      "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/3.0)",
+      "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/4.0)",
       Accept: "text/html,application/xhtml+xml",
       Referer: "https://www.sebi.gov.in/",
     },
@@ -313,7 +374,7 @@ export async function collectSebiListings() {
 
   if (!filings.length) {
     throw new Error(
-      `No DRHP records parsed. HTML length: ${html.length}.`
+      `No SEBI filing records parsed. HTML length: ${html.length}.`
     );
   }
 
@@ -336,7 +397,11 @@ export async function collectSebiListings() {
 
       try {
         const collectedAt = new Date().toISOString();
-        const queueHash = sha256(`SEBI|${filing.sourceUrl}`);
+        const detectedStatus = getDetectedStatus(filing.documentType);
+
+        const queueHash = sha256(
+          `SEBI|${filing.sourceUrl}|${filing.documentType}`
+        );
 
         const queuePayload = {
           source_name: "SEBI",
@@ -344,13 +409,17 @@ export async function collectSebiListings() {
           external_id: filing.sourceUrl,
           company_name: filing.companyName,
           ipo_type: null,
-          drhp_filed_date: filing.filingDate,
-          detected_status: "drhp_filed",
+          drhp_filed_date:
+            filing.documentType === "drhp"
+              ? filing.filingDate
+              : null,
+          detected_status: detectedStatus,
           raw_payload: {
             title: filing.title,
             filing_date: filing.filingDate,
             source_url: filing.sourceUrl,
             source: "SEBI",
+            document_type: filing.documentType,
             pdf_verification_status: "pending",
           },
           content_hash: queueHash,
@@ -360,15 +429,15 @@ export async function collectSebiListings() {
         const evidencePayload = {
           source_name: "SEBI",
           source_url: filing.sourceUrl,
-          evidence_type: "drhp_filing_listing",
-          field_name: "drhp_filed_date",
+          evidence_type: getFilingEvidenceType(filing.documentType),
+          field_name: "filing_date",
           field_value: filing.filingDate,
           issuer_name: filing.companyName,
           is_official_source: true,
           content_hash: sha256(
             [
               "SEBI",
-              "DRHP_FILING_LISTING",
+              filing.documentType,
               filing.sourceUrl,
               filing.filingDate,
               filing.title,
@@ -378,8 +447,10 @@ export async function collectSebiListings() {
           metadata: {
             title: filing.title,
             listing_page: SEBI_URL,
+            document_type: filing.documentType,
+            filing_date: filing.filingDate,
             evidence_scope:
-              "SEBI listing entry only; PDF verification is a separate stage.",
+              "Official SEBI listing entry only; PDF verification remains separate.",
           },
         };
 
@@ -409,7 +480,7 @@ export async function collectSebiListings() {
   );
 
   return {
-    success: true,
+    success: queueErrors === 0,
     detected: filings.length,
     processed: batch.length,
     inserted,
@@ -418,10 +489,15 @@ export async function collectSebiListings() {
     evidenceDuplicates,
     queueErrors,
     remainingInListing: Math.max(0, filings.length - batch.length),
+    documentCounts: {
+      drhp: filings.filter((f) => f.documentType === "drhp").length,
+      udrhp: filings.filter((f) => f.documentType === "udrhp_i").length,
+      rhp: filings.filter((f) => f.documentType === "rhp").length,
+      corrigendum: filings.filter((f) => f.documentType === "addendum").length,
+    },
     message:
       `Detected ${filings.length}; processed ${batch.length}; ` +
-      `inserted ${inserted}; duplicates ${duplicates}; ` +
-      `errors ${queueErrors}. PDF verification has not run yet.`,
+      `inserted ${inserted}; duplicates ${duplicates}; errors ${queueErrors}.`,
   };
 }
 
@@ -449,11 +525,6 @@ function normalizeIssuer(value: string): string {
     .trim();
 }
 
-/**
- * Strict first-page issuer check.
- * Requires the complete normalized company name as a phrase.
- * A company name found somewhere in the full prospectus is not enough.
- */
 function issuerMatches(company: string, firstPageText: string): boolean {
   const expected = normalizeIssuer(company);
   const actual = ` ${normalizeIssuer(firstPageText)} `;
@@ -514,20 +585,17 @@ function classifyDocument(text: string): {
 } {
   const opening = text.slice(0, 30000).replace(/\s+/g, " ").toUpperCase();
 
-  if (/\bADDENDUM\b/.test(opening)) {
+  if (/\b(?:CORRIGENDUM|ADDENDUM)\b/.test(opening)) {
     return {
       type: "addendum",
       underlying: null,
       status: "ambiguous",
-      signals: [
-        "ADDENDUM_FOUND",
-        "UNDERLYING_DOCUMENT_NEEDS_REVIEW",
-      ],
+      signals: ["ADDENDUM_OR_CORRIGENDUM_FOUND"],
     };
   }
 
-  const types: DocumentType[] = [];
   const signals: string[] = [];
+  const types: DocumentType[] = [];
 
   if (
     /\bUPDATED\s+DRAFT\s+RED\s+HERRING\s+PROSPECTUS\b/.test(opening) ||
@@ -582,17 +650,17 @@ function classifyDocument(text: string): {
     };
   }
 
-  const detectedType = unique[0];
+  const detected = unique[0];
 
   const underlying: UnderlyingDocumentType | null =
-  detectedType === "draft_abridged_prospectus" ||
-  detectedType === "addendum" ||
-  detectedType === "other"
-    ? null
-    : detectedType;
+    detected === "draft_abridged_prospectus" ||
+    detected === "addendum" ||
+    detected === "other"
+      ? null
+      : detected;
 
   return {
-    type: detectedType,
+    type: detected,
     underlying,
     status: "verified",
     signals,
@@ -684,7 +752,7 @@ async function fetchPdfBuffer(
       redirect: "error",
       signal: AbortSignal.timeout(12000),
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/3.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/4.0)",
         Accept: "application/pdf,application/octet-stream",
         Referer: "https://www.sebi.gov.in/",
       },
@@ -714,8 +782,7 @@ async function fetchPdfBuffer(
   } catch (error) {
     return {
       success: false,
-      reason:
-        error instanceof Error ? error.message : "pdf_fetch_failed",
+      reason: error instanceof Error ? error.message : "pdf_fetch_failed",
     };
   }
 }
@@ -723,8 +790,7 @@ async function fetchPdfBuffer(
 /**
  * STAGE 2
  * Scan all official PDF candidates on the SEBI detail page.
- * A PDF is selected only when exactly one candidate has an exact
- * normalized issuer-name phrase on its first page.
+ * Automatic selection only if exactly one official PDF matches issuer.
  */
 export async function verifySebiFiling(
   filingUrl: string,
@@ -748,7 +814,7 @@ export async function verifySebiFiling(
       redirect: "error",
       signal: AbortSignal.timeout(8000),
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/3.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/4.0)",
         Accept: "text/html,application/xhtml+xml",
         Referer: "https://www.sebi.gov.in/",
       },
@@ -776,7 +842,6 @@ export async function verifySebiFiling(
       return emptyPdfResult("pdf_not_found");
     }
 
-    // Never select only the first PDF when the page has too many candidates.
     if (candidates.length > MAX_PDF_CANDIDATES) {
       return emptyPdfResult("too_many_pdf_candidates");
     }
@@ -805,7 +870,6 @@ export async function verifySebiFiling(
       }
 
       try {
-        // pdf-parse 1.1.1: parse only the first page for issuer verification.
         const firstPage = await pdfParse(fetched.buffer, { max: 1 });
 
         if (issuerMatches(companyName, firstPage.text || "")) {
@@ -831,20 +895,14 @@ export async function verifySebiFiling(
         documentClassificationStatus: "ambiguous",
         issuerIdentityStatus: "conflict",
         validationStatus: "conflict",
-        signals: [
-          "MULTIPLE_PDFS_MATCHED_ISSUER_FIRST_PAGE",
-          "MANUAL_DOCUMENT_SELECTION_REQUIRED",
-        ],
+        signals: ["MULTIPLE_PDFS_MATCHED_ISSUER_FIRST_PAGE"],
       };
     }
 
     if (scanIncomplete) {
       return {
         ...emptyPdfResult("pdf_candidate_scan_incomplete"),
-        signals: [
-          "NOT_ALL_PDF_CANDIDATES_COULD_BE_VERIFIED",
-          "AUTOMATIC_SELECTION_BLOCKED",
-        ],
+        signals: ["NOT_ALL_PDF_CANDIDATES_VERIFIED"],
       };
     }
 
@@ -859,7 +917,6 @@ export async function verifySebiFiling(
 
     const selected = matches[0];
 
-    // Reparse the one selected PDF fully for document classification.
     let parsed;
 
     try {
@@ -879,8 +936,6 @@ export async function verifySebiFiling(
       return emptyPdfResult("pdf_text_empty");
     }
 
-    // Repeat the issuer check against the first page of the selected PDF.
-    // Do not use a match found somewhere later in the full prospectus.
     const firstPageAgain = await pdfParse(selected.buffer, { max: 1 });
 
     if (!issuerMatches(companyName, firstPageAgain.text || "")) {
@@ -895,9 +950,6 @@ export async function verifySebiFiling(
     const document = classifyDocument(text);
     const ipo = classifyIpoType(text);
 
-    const validationStatus =
-      document.status === "verified" ? "valid" : "unverified";
-
     return {
       status: "pdf_processed",
       pdfUrl: selected.candidate.url,
@@ -907,7 +959,8 @@ export async function verifySebiFiling(
       underlyingDocumentType: document.underlying,
       documentClassificationStatus: document.status,
       issuerIdentityStatus: "verified",
-      validationStatus,
+      validationStatus:
+        document.status === "verified" ? "valid" : "unverified",
       signals: [
         "EXACT_ISSUER_PHRASE_FOUND_ON_FIRST_PAGE",
         "ONLY_ONE_PDF_MATCHED_ISSUER",
@@ -927,8 +980,8 @@ export async function verifySebiFiling(
 }
 
 /**
- * Save verified PDF evidence.
- * This function does not link or publish an IPO.
+ * Save PDF evidence without publishing or linking.
+ * Old ambiguous and unverified evidence is never upgraded.
  */
 export async function savePdfEvidence(
   queue: {
@@ -948,6 +1001,13 @@ export async function savePdfEvidence(
 ): Promise<number> {
   if (!result.pdfUrl || !result.issuerMatch) return 0;
 
+  if (
+    result.documentClassificationStatus !== "verified" ||
+    !result.documentType
+  ) {
+    return 0;
+  }
+
   const queuePayload = {
     source_name: queue.source_name,
     source_url: queue.source_url,
@@ -961,22 +1021,32 @@ export async function savePdfEvidence(
     review_status: queue.review_status,
   };
 
-  const evidenceType = result.ipoType
-    ? "drhp_document_ipo_type"
-    : "drhp_document";
+  const evidenceTypeByDocument: Record<DocumentType, string> = {
+    drhp: "drhp_document",
+    udrhp_i: "drhp_document",
+    draft_abridged_prospectus: "drhp_document",
+    rhp: "drhp_document",
+    prospectus: "drhp_document",
+    addendum: "drhp_document",
+    other: "drhp_document",
+  };
+
+  // Keep the existing database-compatible evidence type.
+  // Exact document type is preserved in metadata and typed columns.
+  const evidenceType = evidenceTypeByDocument[result.documentType];
 
   const evidencePayload = {
     source_name: "SEBI",
     source_url: result.pdfUrl,
     evidence_type: evidenceType,
-    field_name: result.ipoType ? "ipo_type" : "document_url",
-    field_value: result.ipoType || result.pdfUrl,
+    field_name: "document_type",
+    field_value: result.documentType,
     issuer_name: queue.company_name,
     is_official_source: true,
     content_hash: sha256(
       [
         "SEBI",
-        "PDF_DOCUMENT",
+        result.documentType,
         result.pdfUrl,
         result.pdfHash || "unknown",
       ].join("|")
@@ -997,7 +1067,7 @@ export async function savePdfEvidence(
     },
   };
 
-  const { error: rpcError } = await supabaseAdmin.rpc(
+  const { data, error: rpcError } = await supabaseAdmin.rpc(
     "save_ipo_collection_record",
     {
       p_queue: queuePayload as never,
@@ -1009,16 +1079,23 @@ export async function savePdfEvidence(
     throw new Error(rpcError.message);
   }
 
+  const rpcResult = data as {
+    success?: boolean;
+    queue_id?: string;
+  } | null;
+
+  if (!rpcResult?.success || !rpcResult.queue_id) {
+    throw new Error("SEBI evidence RPC returned an invalid queue ID.");
+  }
+
   const { data: rows, error } = await supabaseAdmin
     .from("ipo_source_evidence")
     .select(
-      "id, source_url, evidence_type, metadata, validation_status, document_classification_status, issuer_identity_status"
+      "id, metadata, validation_status, document_classification_status, issuer_identity_status"
     )
-    .eq("queue_id", queue.id)
-    .in("evidence_type", [
-      "drhp_document",
-      "drhp_document_ipo_type",
-    ]);
+    .eq("queue_id", rpcResult.queue_id)
+    .eq("evidence_type", evidenceType)
+    .eq("content_hash", evidencePayload.content_hash);
 
   if (error) {
     throw new Error(error.message);
@@ -1032,44 +1109,13 @@ export async function savePdfEvidence(
         ? (row.metadata as Record<string, unknown>)
         : {};
 
-    const storedUrl =
-      typeof metadata.document_url === "string"
-        ? metadata.document_url
-        : row.source_url;
-
-    if (storedUrl !== result.pdfUrl) continue;
-
     const engine =
       typeof metadata.classification_engine === "string"
         ? metadata.classification_engine
         : null;
 
-    const isAutomatedRecord =
-      engine !== null &&
-      AUTOMATED_VERIFIER_VERSIONS.has(engine);
-
-    const isCompletelyUnverified =
-      row.validation_status === "unverified" &&
-      row.document_classification_status === "unverified" &&
-      row.issuer_identity_status === "unverified";
-
-    if (!isAutomatedRecord && !isCompletelyUnverified) {
-      continue;
-    }
-
-    const nextMetadata = {
-      ...metadata,
-      classification_engine: VERIFIER_VERSION,
-      classification_checked_at: new Date().toISOString(),
-      document_status: result.status,
-      detected_ipo_type: result.ipoType,
-      classification_signals: result.signals,
-      pdf_sha256: result.pdfHash,
-      issuer_match_verified: true,
-      document_type_detected: result.documentType,
-      underlying_document_type_detected:
-        result.underlyingDocumentType,
-    };
+    // Only the exact v4 record may be refreshed.
+    if (engine !== VERIFIER_VERSION) continue;
 
     const { error: updateError } = await supabaseAdmin
       .from("ipo_source_evidence")
@@ -1082,7 +1128,11 @@ export async function savePdfEvidence(
         detected_ipo_type: result.ipoType,
         validation_status: result.validationStatus,
         classification_source_url: result.pdfUrl,
-        metadata: nextMetadata,
+        metadata: {
+          ...metadata,
+          classification_checked_at: new Date().toISOString(),
+          classification_engine: VERIFIER_VERSION,
+        },
       })
       .eq("id", row.id);
 
@@ -1097,7 +1147,7 @@ export async function savePdfEvidence(
     const { error: queueUpdateError } = await supabaseAdmin
       .from("ipo_import_queue")
       .update({ ipo_type: result.ipoType })
-      .eq("id", queue.id)
+      .eq("id", rpcResult.queue_id)
       .eq("review_status", "pending")
       .is("ipo_type", null);
 

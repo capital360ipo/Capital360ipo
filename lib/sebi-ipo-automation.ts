@@ -196,7 +196,7 @@ export function parseSebiFilings(html: string): Filing[] {
         if (companyName.length < 3) continue;
 
         found.set(url.href, {
-          companyName, title, filingDate,
+          companyName, title, filingDate: date,
           sourceUrl: url.href, documentType,
         });
       } catch {
@@ -768,6 +768,18 @@ export async function savePdfEvidence(
     const stage = stageForDocument(result.documentType);
 
     if (stage) {
+      const rawPayload =
+        queue.raw_payload &&
+        typeof queue.raw_payload === "object" &&
+        !Array.isArray(queue.raw_payload)
+          ? (queue.raw_payload as Record<string, unknown>)
+          : {};
+
+      const filingDate =
+        typeof rawPayload.filing_date === "string"
+          ? rawPayload.filing_date
+          : queue.drhp_filed_date;
+
       const { data: savedEvidence, error: evidenceReadError } =
         await supabaseAdmin
           .from("ipo_source_evidence")
@@ -792,9 +804,9 @@ export async function savePdfEvidence(
               lifecycle_stage: stage,
               assessment_status: "verified",
               identity_match_status: "matched",
-              confidence_score: 100,
+              confidence_score: null,
               evidence_ids: evidenceIds,
-              effective_date: queue.drhp_filed_date,
+              effective_date: filingDate,
               source_summary: `SEBI ${result.documentType.toUpperCase()} PDF verified; issuer matched.`,
               assessment_notes: `Verifier ${VERSION}. No automatic publication or IPO linking.`,
               assessed_at: new Date().toISOString(),

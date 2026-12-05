@@ -1,3 +1,4 @@
+
 import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -5,7 +6,9 @@ import { supabaseAdmin } from "@/lib/supabase-admin";
 import { requireApiRole } from "@/lib/require-api-role";
 import {
   savePdfEvidence,
+  verifyKnownSebiPdf,
   verifySebiFiling,
+  type PdfResult,
 } from "@/lib/sebi-ipo-automation";
 
 export const runtime = "nodejs";
@@ -15,6 +18,7 @@ export const maxDuration = 60;
 const BATCH_SIZE = 1;
 const STALE_PROCESSING_MINUTES = 10;
 const MAX_ATTEMPTS = 3;
+const MAX_KNOWN_PDF_CANDIDATES = 5;
 
 type VerificationMode = "pending" | "failed" | "stale" | "reverify";
 
@@ -109,6 +113,94 @@ function isRetryableResult(status: string): boolean {
   return false;
 }
 
+function shouldTryKnownPdfFallback(status: string): boolean {
+  return (
+    status === "pdf_candidate_scan_incomplete" ||
+    status === "pdf_not_found" ||
+    status === "pdf_fetch_failed"
+  );
+}
+
+/**
+ * Finds only previously recorded official SEBI PDFs belonging
+ * to this exact queue record and re-downloads/re-verifies them.
+ *
+ * Existing database classification is not trusted as proof.
+ */
+async function verifyPreviouslyRecordedPdf(
+  item: QueueRecord
+): Promise<PdfResult | null> {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("ipo_source_evidence")
+      .select("source_url, observed_at")
+      .eq("queue_id", item.id)
+      .eq("source_name", "SEBI")
+      .eq("evidence_type", "drhp_document")
+      .eq("is_official_source", true)
+      .eq("issuer_identity_status", "verified")
+      .order("observed_at", { ascending: false })
+      .limit(MAX_KNOWN_PDF_CANDIDATES);
+
+    if (error) {
+      console.error(
+        "Unable to load previously recorded SEBI PDFs:",
+        item.company_name,
+        error.message
+      );
+      return null;
+    }
+
+    const urls = [
+      ...new Set(
+        (data || [])
+          .map(row => row.source_url)
+          .filter(
+            (value): value is string =>
+              typeof value === "string" && value.length > 0
+          )
+      ),
+    ];
+
+    if (!urls.length) {
+      return null;
+    }
+
+    for (const pdfUrl of urls) {
+      const result = await verifyKnownSebiPdf(
+        pdfUrl,
+        item.company_name
+      );
+
+      if (result.pdfUrl && result.issuerMatch) {
+        return {
+          ...result,
+          signals: [
+            "RECOVERED_FROM_EXISTING_QUEUE_EVIDENCE",
+            ...result.signals,
+          ],
+        };
+      }
+
+      console.warn(
+        "Previously recorded SEBI PDF did not pass re-verification:",
+        item.company_name,
+        result.status
+      );
+    }
+
+    return null;
+  } catch (error) {
+    console.error(
+      "Previously recorded PDF fallback failed:",
+      item.company_name,
+      error
+    );
+
+    return null;
+  }
+}
+
 async function promoteExhaustedRows(
   rows: QueueRecord[],
   expectedStatus: "failed" | "processing",
@@ -167,7 +259,6 @@ async function loadBatch(
   const selectedColumns =
     "id, source_name, source_url, external_id, company_name, ipo_type, drhp_filed_date, detected_status, raw_payload, content_hash, review_status";
 
-  // Controlled re-verification: only explicitly selected needs_review rows.
   if (reverifyIds?.length) {
     const { data, error } = await supabaseAdmin
       .from("ipo_import_queue")
@@ -200,7 +291,6 @@ async function loadBatch(
     };
   }
 
-  // Priority 1: New pending records.
   const { data: pendingRows, error: pendingError } =
     await supabaseAdmin
       .from("ipo_import_queue")
@@ -228,7 +318,6 @@ async function loadBatch(
     };
   }
 
-  // Priority 2: Retry failed records.
   const { data: failedRows, error: failedError } =
     await supabaseAdmin
       .from("ipo_import_queue")
@@ -266,7 +355,6 @@ async function loadBatch(
     };
   }
 
-  // Priority 3: Recover stale processing records.
   const { data: staleRows, error: staleError } =
     await supabaseAdmin
       .from("ipo_import_queue")
@@ -355,6 +443,7 @@ async function runVerification(reverifyIds?: string[]) {
     let retryScheduled = 0;
     let failed = 0;
     let skipped = 0;
+    let knownPdfFallbackUsed = 0;
 
     const results: Array<{
       company: string;
@@ -364,7 +453,9 @@ async function runVerification(reverifyIds?: string[]) {
       pdfFound: boolean;
       issuerMatched: boolean;
       documentType: string | null;
+      underlyingDocumentType: string | null;
       ipoType: string | null;
+      knownPdfFallbackUsed: boolean;
     }> = [];
 
     for (const item of queue) {
@@ -373,7 +464,6 @@ async function runVerification(reverifyIds?: string[]) {
       const attemptNumber = previousAttempts + 1;
       const startedAt = new Date().toISOString();
 
-      // Atomically claim the selected queue record.
       let claimQuery = supabaseAdmin
         .from("ipo_import_queue")
         .update({
@@ -421,7 +511,9 @@ async function runVerification(reverifyIds?: string[]) {
           pdfFound: false,
           issuerMatched: false,
           documentType: null,
+          underlyingDocumentType: null,
           ipoType: null,
+          knownPdfFallbackUsed: false,
         });
         continue;
       }
@@ -436,16 +528,37 @@ async function runVerification(reverifyIds?: string[]) {
           pdfFound: false,
           issuerMatched: false,
           documentType: null,
+          underlyingDocumentType: null,
           ipoType: null,
+          knownPdfFallbackUsed: false,
         });
         continue;
       }
 
       try {
-        const result = await verifySebiFiling(
+        let result = await verifySebiFiling(
           item.source_url,
           item.company_name
         );
+
+        let fallbackUsed = false;
+
+        // Only use the known-PDF fallback for recoverable listing-page
+        // candidate discovery/fetch failures. Never replace a successful
+        // normal verification with an older evidence URL.
+        if (shouldTryKnownPdfFallback(result.status)) {
+          const knownResult = await verifyPreviouslyRecordedPdf(item);
+
+          if (
+            knownResult &&
+            knownResult.pdfUrl &&
+            knownResult.issuerMatch
+          ) {
+            result = knownResult;
+            fallbackUsed = true;
+            knownPdfFallbackUsed++;
+          }
+        }
 
         if (result.pdfUrl) pdfFound++;
         if (result.issuerMatch) issuerMatched++;
@@ -485,6 +598,7 @@ async function runVerification(reverifyIds?: string[]) {
           validation_status: result.validationStatus,
           detected_ipo_type: result.ipoType,
           signals: result.signals,
+          known_pdf_fallback_used: fallbackUsed,
         };
 
         const finalPayload: Record<string, unknown> = {
@@ -500,6 +614,7 @@ async function runVerification(reverifyIds?: string[]) {
           finalPayload.pdf_verification_completed_at = finishedAt;
           finalPayload.pdf_verification_verified_at = finishedAt;
           delete finalPayload.pdf_verification_error;
+          delete finalPayload.pdf_verification_retryable;
         } else if (finalStatus === "failed") {
           finalPayload.pdf_verification_retryable = true;
           finalPayload.pdf_verification_error =
@@ -551,7 +666,9 @@ async function runVerification(reverifyIds?: string[]) {
           pdfFound: Boolean(result.pdfUrl),
           issuerMatched: result.issuerMatch,
           documentType: result.documentType,
+          underlyingDocumentType: result.underlyingDocumentType,
           ipoType: result.ipoType,
+          knownPdfFallbackUsed: fallbackUsed,
         });
       } catch (error) {
         failed++;
@@ -617,7 +734,9 @@ async function runVerification(reverifyIds?: string[]) {
           pdfFound: false,
           issuerMatched: false,
           documentType: null,
+          underlyingDocumentType: null,
           ipoType: null,
+          knownPdfFallbackUsed: false,
         });
       }
     }
@@ -627,6 +746,7 @@ async function runVerification(reverifyIds?: string[]) {
       `needs review ${needsReview}; retry scheduled ${retryScheduled}; ` +
       `PDF found ${pdfFound}; issuer matched ${issuerMatched}; ` +
       `evidence updated ${classificationsUpdated}; ` +
+      `known PDF fallback used ${knownPdfFallbackUsed}; ` +
       `failed ${failed}; skipped ${skipped}.`;
 
     await logResult(failed ? "failed" : "success", message);
@@ -643,6 +763,7 @@ async function runVerification(reverifyIds?: string[]) {
       pdfFound,
       issuerMatched,
       classificationsUpdated,
+      knownPdfFallbackUsed,
       failed,
       skipped,
       verificationMode: mode,

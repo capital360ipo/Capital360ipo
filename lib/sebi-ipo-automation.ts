@@ -1,3 +1,4 @@
+
 import "server-only";
 
 import { createHash } from "crypto";
@@ -10,13 +11,15 @@ const SEBI_URL =
 const SEBI_HOSTS = new Set(["www.sebi.gov.in", "sebi.gov.in"]);
 const MAX_PAGE_SIZE = 3 * 1024 * 1024;
 const MAX_PDF_SIZE = 15 * 1024 * 1024;
-const VERIFIER_VERSION = "capital360ipo_pdf_verifier_v2";
+const MAX_PDF_CANDIDATES = 8;
+const MAX_PDF_SCAN_TOTAL = 45 * 1024 * 1024;
 
-// Previously generated automated evidence versions.
-// Only these known verifier versions are eligible for automated reclassification.
+const VERIFIER_VERSION = "capital360ipo_pdf_verifier_v3";
+
 const AUTOMATED_VERIFIER_VERSIONS = new Set([
   "capital360ipo_pdf_verifier_v1",
   "capital360ipo_pdf_verifier_v2",
+  "capital360ipo_pdf_verifier_v3",
 ]);
 
 const SEBI_SAVE_CONCURRENCY = 8;
@@ -65,7 +68,12 @@ export type PdfResult = {
   issuerMatch: boolean;
 };
 
-export function sha256(value: string | Buffer): string {
+type PdfCandidate = {
+  url: string;
+  label: string;
+};
+
+function sha256(value: string | Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
@@ -84,18 +92,9 @@ function cleanText(value: string): string {
 
 function parseDate(value: string): string | null {
   const months: Record<string, string> = {
-    jan: "01",
-    feb: "02",
-    mar: "03",
-    apr: "04",
-    may: "05",
-    jun: "06",
-    jul: "07",
-    aug: "08",
-    sep: "09",
-    oct: "10",
-    nov: "11",
-    dec: "12",
+    jan: "01", feb: "02", mar: "03", apr: "04",
+    may: "05", jun: "06", jul: "07", aug: "08",
+    sep: "09", oct: "10", nov: "11", dec: "12",
   };
 
   const iso = value.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
@@ -149,7 +148,7 @@ function parseDate(value: string): string | null {
 function extractCompanyName(title: string): string {
   return cleanText(title)
     .replace(
-      /\s*[-–—:]\s*(?:draft\s+)?(?:abridged\s+)?(?:red\s+herring\s+)?prospectus\b[\s\S]*$/i,
+      /\s*[-–—:]\s*(?:draft\s+)?(?:abridged\s+)?(?:red\s+)?(?:herring\s+)?prospectus\b[\s\S]*$/i,
       ""
     )
     .replace(
@@ -280,8 +279,7 @@ async function saveRecord(
 /**
  * STAGE 1
  * Collect SEBI listing records only.
- * Uses bounded concurrency to reduce Vercel timeout risk.
- * PDF processing is handled separately.
+ * PDF verification is performed separately.
  */
 export async function collectSebiListings() {
   const response = await fetch(SEBI_URL, {
@@ -289,7 +287,7 @@ export async function collectSebiListings() {
     redirect: "error",
     signal: AbortSignal.timeout(10000),
     headers: {
-      "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/2.0)",
+      "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/3.0)",
       Accept: "text/html,application/xhtml+xml",
       Referer: "https://www.sebi.gov.in/",
     },
@@ -326,25 +324,19 @@ export async function collectSebiListings() {
   let evidenceInserted = 0;
   let evidenceDuplicates = 0;
   let queueErrors = 0;
-
   let nextIndex = 0;
 
   async function worker() {
     while (true) {
       const index = nextIndex++;
 
-      if (index >= batch.length) {
-        return;
-      }
+      if (index >= batch.length) return;
 
       const filing = batch[index];
 
       try {
         const collectedAt = new Date().toISOString();
-
-        const queueHash = sha256(
-          `SEBI|${filing.sourceUrl}`
-        );
+        const queueHash = sha256(`SEBI|${filing.sourceUrl}`);
 
         const queuePayload = {
           source_name: "SEBI",
@@ -391,40 +383,26 @@ export async function collectSebiListings() {
           },
         };
 
-        const result = await saveRecord(
-          queuePayload,
-          evidencePayload
-        );
+        const result = await saveRecord(queuePayload, evidencePayload);
 
-        if (result.queue_inserted) {
-          inserted++;
-        } else {
-          duplicates++;
-        }
+        if (result.queue_inserted) inserted++;
+        else duplicates++;
 
-        if (result.evidence_inserted) {
-          evidenceInserted++;
-        } else {
-          evidenceDuplicates++;
-        }
+        if (result.evidence_inserted) evidenceInserted++;
+        else evidenceDuplicates++;
       } catch (error) {
         queueErrors++;
 
         console.error(
           "SEBI filing save failed:",
           filing.companyName,
-          error instanceof Error
-            ? error.message
-            : "Unknown error"
+          error instanceof Error ? error.message : "Unknown error"
         );
       }
     }
   }
 
-  const workerCount = Math.min(
-    SEBI_SAVE_CONCURRENCY,
-    batch.length
-  );
+  const workerCount = Math.min(SEBI_SAVE_CONCURRENCY, batch.length);
 
   await Promise.all(
     Array.from({ length: workerCount }, () => worker())
@@ -439,15 +417,11 @@ export async function collectSebiListings() {
     evidenceInserted,
     evidenceDuplicates,
     queueErrors,
-    remainingInListing: Math.max(
-      0,
-      filings.length - batch.length
-    ),
+    remainingInListing: Math.max(0, filings.length - batch.length),
     message:
       `Detected ${filings.length}; processed ${batch.length}; ` +
       `inserted ${inserted}; duplicates ${duplicates}; ` +
-      `errors ${queueErrors}. ` +
-      "PDF verification has not run yet.",
+      `errors ${queueErrors}. PDF verification has not run yet.`,
   };
 }
 
@@ -475,14 +449,61 @@ function normalizeIssuer(value: string): string {
     .trim();
 }
 
-function issuerMatches(company: string, pdfText: string): boolean {
+/**
+ * Strict first-page issuer check.
+ * Requires the complete normalized company name as a phrase.
+ * A company name found somewhere in the full prospectus is not enough.
+ */
+function issuerMatches(company: string, firstPageText: string): boolean {
   const expected = normalizeIssuer(company);
+  const actual = ` ${normalizeIssuer(firstPageText)} `;
 
-  if (expected.split(" ").length < 2) return false;
+  if (!expected || expected.length < 8) return false;
 
-  const opening = ` ${normalizeIssuer(pdfText.slice(0, 30000))} `;
+  const words = expected.split(" ").filter(Boolean);
 
-  return opening.includes(` ${expected} `);
+  if (words.length < 2) return false;
+
+  return actual.includes(` ${expected} `);
+}
+
+function extractPdfCandidates(
+  html: string,
+  detailUrl: URL
+): PdfCandidate[] {
+  const links = [
+    ...html.matchAll(
+      /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
+    ),
+  ];
+
+  const candidates = new Map<string, PdfCandidate>();
+
+  for (const link of links) {
+    try {
+      const url = new URL(
+        link[1].replace(/&amp;/gi, "&"),
+        detailUrl.href
+      );
+
+      if (!validPdfUrl(url)) continue;
+
+      const position = link.index ?? 0;
+      const context = html.slice(
+        Math.max(0, position - 300),
+        Math.min(html.length, position + link[0].length + 500)
+      );
+
+      candidates.set(url.href, {
+        url: url.href,
+        label: cleanText(`${link[2]} ${context}`),
+      });
+    } catch {
+      continue;
+    }
+  }
+
+  return [...candidates.values()];
 }
 
 function classifyDocument(text: string): {
@@ -566,9 +587,7 @@ function classifyDocument(text: string): {
   const underlying: UnderlyingDocumentType | null =
     detectedType === "draft_abridged_prospectus"
       ? null
-      : detectedType === "addendum"
-        ? null
-        : detectedType;
+      : detectedType;
 
   return {
     type: detectedType,
@@ -651,10 +670,59 @@ function emptyPdfResult(status: string): PdfResult {
   };
 }
 
+async function fetchPdfBuffer(
+  candidate: PdfCandidate
+): Promise<
+  | { success: true; buffer: Buffer }
+  | { success: false; reason: string }
+> {
+  try {
+    const response = await fetch(candidate.url, {
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(12000),
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/3.0)",
+        Accept: "application/pdf,application/octet-stream",
+        Referer: "https://www.sebi.gov.in/",
+      },
+    });
+
+    if (!response.ok) {
+      return { success: false, reason: `pdf_http_${response.status}` };
+    }
+
+    const size = Number(response.headers.get("content-length") || 0);
+
+    if (size > MAX_PDF_SIZE) {
+      return { success: false, reason: "pdf_too_large" };
+    }
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+
+    if (
+      buffer.length < 8 ||
+      buffer.length > MAX_PDF_SIZE ||
+      buffer.subarray(0, 5).toString("ascii") !== "%PDF-"
+    ) {
+      return { success: false, reason: "invalid_pdf_file" };
+    }
+
+    return { success: true, buffer };
+  } catch (error) {
+    return {
+      success: false,
+      reason:
+        error instanceof Error ? error.message : "pdf_fetch_failed",
+    };
+  }
+}
+
 /**
  * STAGE 2
- * One PDF maximum per filing.
- * All external fetches have strict time limits.
+ * Scan all official PDF candidates on the SEBI detail page.
+ * A PDF is selected only when exactly one candidate has an exact
+ * normalized issuer-name phrase on its first page.
  */
 export async function verifySebiFiling(
   filingUrl: string,
@@ -678,7 +746,7 @@ export async function verifySebiFiling(
       redirect: "error",
       signal: AbortSignal.timeout(8000),
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/2.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/3.0)",
         Accept: "text/html,application/xhtml+xml",
         Referer: "https://www.sebi.gov.in/",
       },
@@ -700,89 +768,125 @@ export async function verifySebiFiling(
       return emptyPdfResult("invalid_detail_page");
     }
 
-    const links = [
-      ...html.matchAll(
-        /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
-      ),
-    ];
+    const candidates = extractPdfCandidates(html, detailUrl);
 
-    let pdfUrl: string | null = null;
-
-    for (const link of links) {
-      try {
-        const candidate = new URL(
-          link[1].replace(/&amp;/gi, "&"),
-          detailUrl.href
-        );
-
-        if (validPdfUrl(candidate)) {
-          pdfUrl = candidate.href;
-          break;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    if (!pdfUrl) {
+    if (!candidates.length) {
       return emptyPdfResult("pdf_not_found");
     }
 
-    const response = await fetch(pdfUrl, {
-      cache: "no-store",
-      redirect: "error",
-      signal: AbortSignal.timeout(12000),
-      headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; Capital360IPO/2.0)",
-        Accept: "application/pdf,application/octet-stream",
-        Referer: "https://www.sebi.gov.in/",
-      },
-    });
-
-    if (!response.ok) {
-      return emptyPdfResult(`pdf_http_${response.status}`);
+    // Never select only the first PDF when the page has too many candidates.
+    if (candidates.length > MAX_PDF_CANDIDATES) {
+      return emptyPdfResult("too_many_pdf_candidates");
     }
 
-    const size = Number(response.headers.get("content-length") || 0);
+    const matches: Array<{
+      candidate: PdfCandidate;
+      buffer: Buffer;
+    }> = [];
 
-    if (size > MAX_PDF_SIZE) {
-      return emptyPdfResult("pdf_too_large");
+    let scanIncomplete = false;
+    let totalDownloaded = 0;
+
+    for (const candidate of candidates) {
+      const fetched = await fetchPdfBuffer(candidate);
+
+      if (!fetched.success) {
+        scanIncomplete = true;
+        continue;
+      }
+
+      totalDownloaded += fetched.buffer.length;
+
+      if (totalDownloaded > MAX_PDF_SCAN_TOTAL) {
+        scanIncomplete = true;
+        break;
+      }
+
+      try {
+        // pdf-parse 1.1.1: parse only the first page for issuer verification.
+        const firstPage = await pdfParse(fetched.buffer, { max: 1 });
+
+        if (issuerMatches(companyName, firstPage.text || "")) {
+          matches.push({
+            candidate,
+            buffer: fetched.buffer,
+          });
+        }
+      } catch (error) {
+        console.error(
+          "SEBI PDF first-page parsing failed:",
+          candidate.url,
+          error instanceof Error ? error.message : "Unknown parser error"
+        );
+
+        scanIncomplete = true;
+      }
     }
 
-    const buffer = Buffer.from(await response.arrayBuffer());
-
-    if (
-      buffer.length < 8 ||
-      buffer.length > MAX_PDF_SIZE ||
-      buffer.subarray(0, 5).toString("ascii") !== "%PDF-"
-    ) {
-      return emptyPdfResult("invalid_pdf_file");
+    if (matches.length > 1) {
+      return {
+        ...emptyPdfResult("multiple_issuer_matching_pdfs"),
+        documentClassificationStatus: "ambiguous",
+        issuerIdentityStatus: "conflict",
+        validationStatus: "conflict",
+        signals: [
+          "MULTIPLE_PDFS_MATCHED_ISSUER_FIRST_PAGE",
+          "MANUAL_DOCUMENT_SELECTION_REQUIRED",
+        ],
+      };
     }
 
+    if (scanIncomplete) {
+      return {
+        ...emptyPdfResult("pdf_candidate_scan_incomplete"),
+        signals: [
+          "NOT_ALL_PDF_CANDIDATES_COULD_BE_VERIFIED",
+          "AUTOMATIC_SELECTION_BLOCKED",
+        ],
+      };
+    }
+
+    if (matches.length !== 1) {
+      return {
+        ...emptyPdfResult("pdf_issuer_mismatch"),
+        issuerIdentityStatus: "conflict",
+        validationStatus: "invalid",
+        signals: ["NO_PDF_FIRST_PAGE_MATCHED_EXPECTED_ISSUER"],
+      };
+    }
+
+    const selected = matches[0];
+
+    // Reparse the one selected PDF fully for document classification.
     let parsed;
 
     try {
-      parsed = await pdfParse(buffer);
+      parsed = await pdfParse(selected.buffer);
     } catch (error) {
       console.error(
-        "SEBI PDF parser warning:",
+        "SEBI selected PDF full parsing failed:",
         error instanceof Error ? error.message : "Unknown parser error"
       );
 
       return emptyPdfResult("pdf_parse_failed");
     }
 
-    const text = parsed.text.slice(0, 2_000_000);
+    const text = (parsed.text || "").slice(0, 2_000_000);
 
     if (!text.trim()) {
       return emptyPdfResult("pdf_text_empty");
     }
 
-    if (!issuerMatches(companyName, text)) {
+    // Repeat the issuer check against the first page of the selected PDF.
+    // Do not use a match found somewhere later in the full prospectus.
+    const firstPageAgain = await pdfParse(selected.buffer, { max: 1 });
+
+    if (!issuerMatches(companyName, firstPageAgain.text || "")) {
       return {
         ...emptyPdfResult("pdf_issuer_mismatch"),
         issuerIdentityStatus: "conflict",
         validationStatus: "invalid",
+        signals: ["SELECTED_PDF_FIRST_PAGE_ISSUER_MISMATCH"],
       };
     }
 
@@ -794,15 +898,20 @@ export async function verifySebiFiling(
 
     return {
       status: "pdf_processed",
-      pdfUrl,
-      pdfHash: sha256(buffer),
+      pdfUrl: selected.candidate.url,
+      pdfHash: sha256(selected.buffer),
       ipoType: ipo.type,
       documentType: document.type,
       underlyingDocumentType: document.underlying,
       documentClassificationStatus: document.status,
       issuerIdentityStatus: "verified",
       validationStatus,
-      signals: [...document.signals, ...ipo.signals],
+      signals: [
+        "EXACT_ISSUER_PHRASE_FOUND_ON_FIRST_PAGE",
+        "ONLY_ONE_PDF_MATCHED_ISSUER",
+        ...document.signals,
+        ...ipo.signals,
+      ],
       issuerMatch: true,
     };
   } catch (error) {
@@ -817,11 +926,7 @@ export async function verifySebiFiling(
 
 /**
  * Save verified PDF evidence.
- *
- * Automated records created by verifier v1 and v2 can be reclassified.
- * Fully unverified records can also be processed.
- * Manual or unrelated records are not overwritten.
- * IPO linking and publishing are not performed here.
+ * This function does not link or publish an IPO.
  */
 export async function savePdfEvidence(
   queue: {
@@ -885,11 +990,11 @@ export async function savePdfEvidence(
       issuer_match_verified: true,
       classification_engine: VERIFIER_VERSION,
       document_type_detected: result.documentType,
-      underlying_document_type_detected: result.underlyingDocumentType,
+      underlying_document_type_detected:
+        result.underlyingDocumentType,
     },
   };
 
-  // Save or reuse the evidence record through the existing RPC.
   const { error: rpcError } = await supabaseAdmin.rpc(
     "save_ipo_collection_record",
     {
@@ -902,7 +1007,6 @@ export async function savePdfEvidence(
     throw new Error(rpcError.message);
   }
 
-  // Read only the PDF evidence attached to this queue item.
   const { data: rows, error } = await supabaseAdmin
     .from("ipo_source_evidence")
     .select(
@@ -931,7 +1035,6 @@ export async function savePdfEvidence(
         ? metadata.document_url
         : row.source_url;
 
-    // Never update evidence belonging to another PDF.
     if (storedUrl !== result.pdfUrl) continue;
 
     const engine =
@@ -939,18 +1042,15 @@ export async function savePdfEvidence(
         ? metadata.classification_engine
         : null;
 
-    // Records made by our known automated verifier versions are eligible.
     const isAutomatedRecord =
       engine !== null &&
       AUTOMATED_VERIFIER_VERSIONS.has(engine);
 
-    // Also allow records that have never been verified in any dimension.
     const isCompletelyUnverified =
       row.validation_status === "unverified" &&
       row.document_classification_status === "unverified" &&
       row.issuer_identity_status === "unverified";
 
-    // Manual or unrelated evidence is protected.
     if (!isAutomatedRecord && !isCompletelyUnverified) {
       continue;
     }
@@ -991,7 +1091,6 @@ export async function savePdfEvidence(
     updated++;
   }
 
-  // Update only an unreviewed queue record with no existing IPO type.
   if (result.ipoType && queue.review_status === "pending") {
     const { error: queueUpdateError } = await supabaseAdmin
       .from("ipo_import_queue")

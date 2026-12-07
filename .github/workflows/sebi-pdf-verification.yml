@@ -1,0 +1,35 @@
+
+name: SEBI PDF Verification
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */2 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sebi-pdf-verification
+  cancel-in-progress: false
+
+jobs:
+  verify-pdfs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Run SEBI PDF Verification
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "CRON_SECRET is missing in GitHub Secrets."
+            exit 1
+          fi
+
+          curl --silent --show-error --fail-with-body \
+            --max-time 90 \
+            --request GET \
+            --header "Authorization: Bearer $CRON_SECRET" \
+            "https://capital360ipo.vercel.app/api/automation/sebi-pdf-verify"

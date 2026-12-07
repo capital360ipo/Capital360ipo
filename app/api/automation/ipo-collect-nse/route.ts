@@ -9,7 +9,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const NSE_URL =
-  "https://www.nseindia.com/market-data/new-stock-exchange-listings-recent";
+  "https://www.nseindia.in/market-data/new-stock-exchange-listings-recent";
 
 const HEADERS = {
   "User-Agent":
@@ -18,10 +18,7 @@ const HEADERS = {
     "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
   "Accept-Language": "en-US,en;q=0.9",
   "Cache-Control": "no-cache",
-  Referer: "https://www.nseindia.com/",
-  "Sec-Fetch-Dest": "document",
-  "Sec-Fetch-Mode": "navigate",
-  "Sec-Fetch-Site": "same-origin",
+  Referer: "https://www.nseindia.in/",
 };
 
 type Listing = {
@@ -56,45 +53,52 @@ function cleanText(value: string): string {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]*>/g, " ")
-    .replace(/&nbsp;|&#160;/gi, " ")
+    .replace(/&nbsp;|&#160;|&#xA0;/gi, " ")
     .replace(/&amp;/gi, "&")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
     .replace(/\s+/g, " ")
     .trim();
 }
 
 function parseDate(value: string): string | null {
-  const months: Record<string, string> = {
-    jan: "01",
-    feb: "02",
-    mar: "03",
-    apr: "04",
-    may: "05",
-    jun: "06",
-    jul: "07",
-    aug: "08",
-    sep: "09",
-    oct: "10",
-    nov: "11",
-    dec: "12",
-  };
+  const input = value.trim();
 
-  const match = value.match(
-    /^\s*(\d{1,2})[-/\s]([A-Za-z]{3,}|[0-9]{1,2})[-/\s](\d{4})\s*$/
+  let match = input.match(
+    /^(\d{1,2})[-/\s]([A-Za-z]{3,}|[0-9]{1,2})[-/\s](\d{4})$/
   );
 
-  if (!match) return null;
+  let day: number;
+  let month: number;
+  let year: number;
 
-  const day = Number(match[1]);
+  if (match) {
+    const months: Record<string, number> = {
+      jan: 1, feb: 2, mar: 3, apr: 4,
+      may: 5, jun: 6, jul: 7, aug: 8,
+      sep: 9, oct: 10, nov: 11, dec: 12,
+    };
 
-  const month = /^\d+$/.test(match[2])
-    ? Number(match[2])
-    : Number(months[match[2].slice(0, 3).toLowerCase()]);
+    day = Number(match[1]);
+    month = /^\d+$/.test(match[2])
+      ? Number(match[2])
+      : months[match[2].slice(0, 3).toLowerCase()];
+    year = Number(match[3]);
+  } else {
+    match = input.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
 
-  const year = Number(match[3]);
+    if (!match) return null;
+
+    year = Number(match[1]);
+    month = Number(match[2]);
+    day = Number(match[3]);
+  }
 
   if (
+    !Number.isInteger(day) ||
+    !Number.isInteger(month) ||
     year < 1900 ||
     year > 2100 ||
     month < 1 ||
@@ -118,41 +122,65 @@ function parseDate(value: string): string | null {
   return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
-function parseListings(html: string): Listing[] {
+function extractCells(row: string): string[] {
+  return [
+    ...row.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi),
+  ].map((cell) => cleanText(cell[1]));
+}
+
+function parseListings(html: string): {
+  listings: Listing[];
+  diagnostic: Record<string, unknown>;
+} {
   const rows = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
 
+  const tableCount = (html.match(/<table\b/gi) || []).length;
+
+  const rowsWithCells = rows
+    .map(extractCells)
+    .filter((cells) => cells.length >= 6);
+
   const listings: Listing[] = [];
+  let dateCandidates = 0;
+  let securityTypeCandidates = 0;
+  let rejectedRows = 0;
 
-  for (const row of rows) {
-    const cells = [
-      ...row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi),
-    ].map((cell) => cleanText(cell[1]));
-
-    if (cells.length < 6) continue;
-
+  for (const cells of rowsWithCells) {
     const listingDate = parseDate(cells[0]);
+
+    if (!listingDate) continue;
+    dateCandidates++;
+
     const securityType = cells[1].trim();
     const symbol = cells[2].trim().toUpperCase();
     const companyName = cells[3].trim();
     const series = cells[4].trim().toUpperCase();
     const isin = cells[5].trim().toUpperCase();
 
-    if (!listingDate || !companyName || companyName.length < 3) {
+    const normalizedSecurityType = securityType.toLowerCase();
+
+    if (!["equity", "sme"].includes(normalizedSecurityType)) {
       continue;
     }
 
-    if (!["equity", "sme"].includes(securityType.toLowerCase())) {
+    securityTypeCandidates++;
+
+    if (
+      !companyName ||
+      companyName.length < 3 ||
+      !/^[A-Z0-9._&-]{1,30}$/.test(symbol) ||
+      !/^INE[A-Z0-9]{9}$/.test(isin)
+    ) {
+      rejectedRows++;
       continue;
     }
 
-    if (!/^[A-Z0-9._&-]{1,30}$/.test(symbol)) continue;
-
-    if (!/^[A-Z]{2}[A-Z0-9]{10}$/.test(isin)) continue;
-
-    if (["N0", "N1", "N2", "N3"].includes(series)) continue;
+    if (["N0", "N1", "N2", "N3"].includes(series)) {
+      continue;
+    }
 
     const ipoType: "SME" | "Mainboard" =
-      securityType.toLowerCase() === "sme" ||
+      normalizedSecurityType === "sme" ||
       ["ST", "SM"].includes(series)
         ? "SME"
         : "Mainboard";
@@ -168,11 +196,31 @@ function parseListings(html: string): Listing[] {
     });
   }
 
-  return listings;
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+
+  const diagnostic = {
+    htmlLength: html.length,
+    tableCount,
+    totalRows: rows.length,
+    rowsWithSixOrMoreCells: rowsWithCells.length,
+    dateCandidates,
+    equityOrSmeCandidates: securityTypeCandidates,
+    rejectedRows,
+    parsedListings: listings.length,
+    pageTitle: titleMatch ? cleanText(titleMatch[1]) : null,
+    headerSamples: rowsWithCells.slice(0, 3),
+    htmlContainsRecentListing:
+      /recent listing|date of listing/i.test(html),
+    htmlContainsAccessDenied:
+      /access denied|captcha|request blocked/i.test(html),
+    htmlContainsJavaScript:
+      /__NEXT_DATA__|application\/json|<script/i.test(html),
+  };
+
+  return { listings, diagnostic };
 }
 
-// Fetch NSE page with detailed error reporting.
-async function fetchNseListings(): Promise<Listing[]> {
+async function fetchNseListings() {
   let response: Response;
 
   try {
@@ -185,19 +233,12 @@ async function fetchNseListings(): Promise<Listing[]> {
     });
   } catch (error) {
     const err = error as Error & {
-      cause?: {
-        code?: string;
-        message?: string;
-      };
+      cause?: { code?: string; message?: string };
     };
 
     throw new Error(
       `NSE network request failed: ${err.message}. ` +
-        `Cause: ${
-          err.cause?.code ||
-          err.cause?.message ||
-          "Not available"
-        }`
+      `Cause: ${err.cause?.code || err.cause?.message || "Not available"}`
     );
   }
 
@@ -215,20 +256,34 @@ async function fetchNseListings(): Promise<Listing[]> {
     );
   }
 
-  const listings = parseListings(html);
+  const parsed = parseListings(html);
 
-  if (listings.length === 0) {
-    throw new Error(
-      `NSE page fetched but no listing rows parsed. HTML length: ${html.length}. Page structure may have changed.`
-    );
-  }
-
-  return listings;
+  return {
+    ...parsed,
+    fetchInfo: {
+      status: response.status,
+      finalUrl: response.url,
+      contentType: response.headers.get("content-type"),
+    },
+  };
 }
 
-// READ-ONLY MODE.
+// READ-ONLY DRY RUN ONLY.
 async function runDryRun() {
-  const listings = await fetchNseListings();
+  const fetched = await fetchNseListings();
+
+  if (fetched.listings.length === 0) {
+    return {
+      success: false,
+      mode: "READ_ONLY_DIAGNOSTIC",
+      message: "NSE page fetched, but listing parser found zero valid rows.",
+      fetchInfo: fetched.fetchInfo,
+      diagnostic: fetched.diagnostic,
+      databaseWrites: 0,
+    };
+  }
+
+  const listings = fetched.listings;
 
   const { data: queueRows, error: queueError } =
     await supabaseAdmin
@@ -260,10 +315,8 @@ async function runDryRun() {
       if (!item.ipo_type) return false;
 
       return (
-        normalizeCompanyName(item.company_name) ===
-          normalizedName &&
-        item.ipo_type.toLowerCase() ===
-          listing.ipoType.toLowerCase()
+        normalizeCompanyName(item.company_name) === normalizedName &&
+        item.ipo_type.toLowerCase() === listing.ipoType.toLowerCase()
       );
     });
 
@@ -307,13 +360,13 @@ async function runDryRun() {
       ipoType: listing.ipoType,
       matchStatus,
       identityVerified: false,
-      matchMethod:
-        "Exact normalized company name + IPO type only",
+      matchMethod: "Exact normalized company name + IPO type only",
       matchedQueue,
     };
   });
 
   return {
+    success: true,
     mode: "READ_ONLY_DRY_RUN",
     detected: listings.length,
     matched,
@@ -322,7 +375,8 @@ async function runDryRun() {
     preview: preview.slice(0, 50),
     previewLimit: 50,
     queueRecordsChecked: queue.length,
-    bondsAndNonEquityExcluded: true,
+    fetchInfo: fetched.fetchInfo,
+    diagnostic: fetched.diagnostic,
     databaseWrites: 0,
     evidenceInserted: 0,
     lifecycleUpdates: 0,
@@ -333,122 +387,12 @@ async function runDryRun() {
   };
 }
 
-// EXPLICIT LINK MODE.
-// Do not run until dry-run results are reviewed.
-async function runNseTypeLinking() {
-  const listings = await fetchNseListings();
-
-  const groups = new Map<string, Listing[]>();
-
-  for (const listing of listings) {
-    const normalizedName = normalizeCompanyName(
-      listing.companyName
-    );
-
-    if (!normalizedName) continue;
-
-    const group = groups.get(normalizedName) || [];
-
-    group.push(listing);
-
-    groups.set(normalizedName, group);
-  }
-
-  let linked = 0;
-  let skipped = 0;
-  let failed = 0;
-
-  const results: Array<Record<string, unknown>> = [];
-
-  for (const [normalizedName, group] of groups) {
-    if (group.length !== 1) {
-      skipped++;
-
-      results.push({
-        companyName: group[0].companyName,
-        reason: "ambiguous_nse_listing_rows",
-        rows: group.length,
-      });
-
-      continue;
-    }
-
-    const listing = group[0];
-
-    const { data, error } = await supabaseAdmin.rpc(
-      "link_nse_ipo_type_to_sebi",
-      {
-        p_company_name: listing.companyName,
-        p_normalized_company_name: normalizedName,
-        p_source_url: NSE_URL,
-        p_security_type: listing.securityType,
-        p_series: listing.series,
-        p_symbol: listing.symbol,
-        p_isin: listing.isin,
-        p_listing_date: listing.listingDate,
-      }
-    );
-
-    if (error) {
-      failed++;
-
-      results.push({
-        companyName: listing.companyName,
-        symbol: listing.symbol,
-        success: false,
-        reason: "database_function_error",
-        error: error.message,
-      });
-
-      continue;
-    }
-
-    const result =
-      data && typeof data === "object"
-        ? (data as Record<string, unknown>)
-        : {};
-
-    if (result.success === true) {
-      linked++;
-    } else {
-      skipped++;
-    }
-
-    results.push({
-      companyName: listing.companyName,
-      symbol: listing.symbol,
-      isin: listing.isin,
-      listingDate: listing.listingDate,
-      ...result,
-    });
-  }
-
-  return {
-    mode: "NSE_SEBI_TYPE_LINKING",
-    detected: listings.length,
-    uniqueCompanyNames: groups.size,
-    linked,
-    skipped,
-    failed,
-    results: results.slice(0, 100),
-    resultLimit: 100,
-    automaticApproval: false,
-    automaticVerification: false,
-    automaticPublication: false,
-    note:
-      "Only exact unique SEBI queue matches with missing IPO type are eligible. Review, verification and publication statuses are not changed.",
-  };
-}
-
 export async function POST(request: NextRequest) {
   const origin = request.headers.get("origin");
 
   if (!origin || origin !== request.nextUrl.origin) {
     return jsonResponse(
-      {
-        success: false,
-        error: "Invalid request origin.",
-      },
+      { success: false, error: "Invalid request origin." },
       403
     );
   }
@@ -473,49 +417,35 @@ export async function POST(request: NextRequest) {
       body.mode ||
       "dry-run";
 
-    if (!["dry-run", "link"].includes(requestedMode)) {
+    if (requestedMode !== "dry-run") {
       return jsonResponse(
         {
           success: false,
-          error: "Invalid mode. Use dry-run or link.",
+          error:
+            "Link Mode is temporarily disabled during NSE parser diagnostics. Use dry-run only.",
         },
-        400
+        409
       );
-    }
-
-    if (requestedMode === "link") {
-      const result = await runNseTypeLinking();
-
-      return jsonResponse({
-        success: true,
-        source: "NSE Recent Equity Listings",
-        collection: result,
-        message:
-          "NSE to SEBI IPO type linking completed.",
-      });
     }
 
     const result = await runDryRun();
 
     return jsonResponse({
-      success: true,
+      success: result.success,
       source: "NSE Recent Equity Listings",
       collection: result,
-      message:
-        "Read-only NSE listing dry run completed.",
-    });
+      message: result.success
+        ? "Read-only NSE listing dry run completed."
+        : "NSE diagnostic completed. Parser needs further inspection.",
+    }, result.success ? 200 : 502);
   } catch (error) {
     const err = error as Error & {
-      cause?: {
-        code?: string;
-        message?: string;
-      };
+      cause?: { code?: string; message?: string };
     };
 
-    const message =
-      err.message || "Unknown NSE listing error";
+    const message = err.message || "Unknown NSE listing error";
 
-    console.error("NSE listing collector failed:", {
+    console.error("NSE listing diagnostic failed:", {
       message,
       cause: err.cause,
       stack: err.stack,
@@ -526,10 +456,8 @@ export async function POST(request: NextRequest) {
         success: false,
         source: "NSE Recent Equity Listings",
         error: message,
-        cause:
-          err.cause?.code ||
-          err.cause?.message ||
-          null,
+        cause: err.cause?.code || err.cause?.message || null,
+        databaseWrites: 0,
       },
       502
     );

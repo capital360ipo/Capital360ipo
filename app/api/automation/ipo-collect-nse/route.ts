@@ -198,6 +198,49 @@ function parseListings(html: string): {
 
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
 
+  // JavaScript source URLs
+  const scriptSources = [
+    ...html.matchAll(
+      /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi
+    ),
+  ].map((match) => match[1]);
+
+  // Recent listing section HTML
+  const recentListingPosition = html.search(
+    /recent listing|date of listing/i
+  );
+
+  const recentListingSnippet =
+    recentListingPosition >= 0
+      ? cleanText(
+          html.slice(
+            Math.max(0, recentListingPosition - 1500),
+            recentListingPosition + 5000
+          )
+        )
+      : null;
+
+  // JavaScript and JSON-related markers
+  const jsonMarkers = [
+    ...html.matchAll(
+      /(?:fetch|axios\.get|\$\.ajax|XMLHttpRequest|application\/json)/gi
+    ),
+  ]
+    .slice(0, 30)
+    .map((match) => ({
+      marker: match[0],
+      position: match.index,
+    }));
+
+  // Possible API endpoint references inside HTML
+  const apiReferences = [
+    ...html.matchAll(
+      /["']([^"' ]*(?:api|json|listing|equity|market-data)[^"' ]*)["']/gi
+    ),
+  ]
+    .slice(0, 50)
+    .map((match) => match[1]);
+
   const diagnostic = {
     htmlLength: html.length,
     tableCount,
@@ -209,12 +252,21 @@ function parseListings(html: string): {
     parsedListings: listings.length,
     pageTitle: titleMatch ? cleanText(titleMatch[1]) : null,
     headerSamples: rowsWithCells.slice(0, 3),
+
     htmlContainsRecentListing:
       /recent listing|date of listing/i.test(html),
+
     htmlContainsAccessDenied:
       /access denied|captcha|request blocked/i.test(html),
+
     htmlContainsJavaScript:
       /__NEXT_DATA__|application\/json|<script/i.test(html),
+
+    // New diagnostic fields
+    scriptSources: scriptSources.slice(0, 50),
+    recentListingSnippet,
+    jsonMarkers,
+    apiReferences: [...new Set(apiReferences)],
   };
 
   return { listings, diagnostic };
@@ -268,7 +320,7 @@ async function fetchNseListings() {
   };
 }
 
-// READ-ONLY DRY RUN ONLY.
+// READ-ONLY DRY RUN ONLY
 async function runDryRun() {
   const fetched = await fetchNseListings();
 
@@ -430,14 +482,17 @@ export async function POST(request: NextRequest) {
 
     const result = await runDryRun();
 
-    return jsonResponse({
-      success: result.success,
-      source: "NSE Recent Equity Listings",
-      collection: result,
-      message: result.success
-        ? "Read-only NSE listing dry run completed."
-        : "NSE diagnostic completed. Parser needs further inspection.",
-    }, result.success ? 200 : 502);
+    return jsonResponse(
+      {
+        success: result.success,
+        source: "NSE Recent Equity Listings",
+        collection: result,
+        message: result.success
+          ? "Read-only NSE listing dry run completed."
+          : "NSE diagnostic completed. Parser needs further inspection.",
+      },
+      result.success ? 200 : 502
+    );
   } catch (error) {
     const err = error as Error & {
       cause?: { code?: string; message?: string };

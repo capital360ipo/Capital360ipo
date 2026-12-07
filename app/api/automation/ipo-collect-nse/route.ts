@@ -198,14 +198,12 @@ function parseListings(html: string): {
 
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
 
-  // JavaScript source URLs
   const scriptSources = [
     ...html.matchAll(
       /<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi
     ),
   ].map((match) => match[1]);
 
-  // Recent listing section HTML
   const recentListingPosition = html.search(
     /recent listing|date of listing/i
   );
@@ -220,7 +218,6 @@ function parseListings(html: string): {
         )
       : null;
 
-  // JavaScript and JSON-related markers
   const jsonMarkers = [
     ...html.matchAll(
       /(?:fetch|axios\.get|\$\.ajax|XMLHttpRequest|application\/json)/gi
@@ -232,7 +229,6 @@ function parseListings(html: string): {
       position: match.index,
     }));
 
-  // Possible API endpoint references inside HTML
   const apiReferences = [
     ...html.matchAll(
       /["']([^"' ]*(?:api|json|listing|equity|market-data)[^"' ]*)["']/gi
@@ -252,17 +248,12 @@ function parseListings(html: string): {
     parsedListings: listings.length,
     pageTitle: titleMatch ? cleanText(titleMatch[1]) : null,
     headerSamples: rowsWithCells.slice(0, 3),
-
     htmlContainsRecentListing:
       /recent listing|date of listing/i.test(html),
-
     htmlContainsAccessDenied:
       /access denied|captcha|request blocked/i.test(html),
-
     htmlContainsJavaScript:
       /__NEXT_DATA__|application\/json|<script/i.test(html),
-
-    // New diagnostic fields
     scriptSources: scriptSources.slice(0, 50),
     recentListingSnippet,
     jsonMarkers,
@@ -270,6 +261,98 @@ function parseListings(html: string): {
   };
 
   return { listings, diagnostic };
+}
+
+// Inspect the actual NSE listing JavaScript file.
+async function inspectListingScript(
+  pageUrl: string,
+  scriptSources: string[]
+) {
+  const sourcePath = scriptSources.find((src) =>
+    /liveMarketNewListingToday\.js/i.test(src)
+  );
+
+  if (!sourcePath) {
+    return {
+      success: false,
+      error: "NSE listing JavaScript file not found in page HTML.",
+    };
+  }
+
+  try {
+    const scriptUrl = new URL(sourcePath, pageUrl);
+
+    const allowedHosts = [
+      "www.nseindia.com",
+      "www.nseindia.in",
+      "nseindia.com",
+      "nseindia.in",
+    ];
+
+    if (!allowedHosts.includes(scriptUrl.hostname)) {
+      return {
+        success: false,
+        error: "Unexpected JavaScript host.",
+      };
+    }
+
+    const response = await fetch(scriptUrl.toString(), {
+      method: "GET",
+      cache: "no-store",
+      redirect: "follow",
+      signal: AbortSignal.timeout(20000),
+      headers: {
+        ...HEADERS,
+        Accept: "*/*",
+        Referer: pageUrl,
+      },
+    });
+
+    if (!response.ok) {
+      return {
+        success: false,
+        status: response.status,
+        sourceUrl: scriptUrl.toString(),
+        error: "Could not fetch NSE listing JavaScript.",
+      };
+    }
+
+    const js = await response.text();
+
+    const endpointMatches = [
+      ...js.matchAll(
+        /["'`]([^"'`]*(?:\/api\/|api\/|market-data|listing|equity|ipo)[^"'`]*)["'`]/gi
+      ),
+    ]
+      .slice(0, 100)
+      .map((match) => match[1]);
+
+    const requestMatches = [
+      ...js.matchAll(
+        /(?:fetch|ajax|axios\.get|url)\s*[\(:=][\s\S]{0,300}/gi
+      ),
+    ]
+      .slice(0, 20)
+      .map((match) => match[0].slice(0, 500));
+
+    return {
+      success: true,
+      status: response.status,
+      sourceUrl: scriptUrl.toString(),
+      contentType: response.headers.get("content-type"),
+      scriptLength: js.length,
+      endpointCandidates: [...new Set(endpointMatches)].slice(0, 60),
+      requestCodeSamples: requestMatches,
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error:
+        error instanceof Error
+          ? error.message
+          : "Unknown JavaScript inspection error.",
+    };
+  }
 }
 
 async function fetchNseListings() {
@@ -310,8 +393,14 @@ async function fetchNseListings() {
 
   const parsed = parseListings(html);
 
+  const scriptInspection = await inspectListingScript(
+    response.url,
+    (parsed.diagnostic.scriptSources as string[]) || []
+  );
+
   return {
     ...parsed,
+    scriptInspection,
     fetchInfo: {
       status: response.status,
       finalUrl: response.url,
@@ -320,7 +409,7 @@ async function fetchNseListings() {
   };
 }
 
-// READ-ONLY DRY RUN ONLY
+// READ-ONLY DRY RUN ONLY.
 async function runDryRun() {
   const fetched = await fetchNseListings();
 
@@ -331,6 +420,7 @@ async function runDryRun() {
       message: "NSE page fetched, but listing parser found zero valid rows.",
       fetchInfo: fetched.fetchInfo,
       diagnostic: fetched.diagnostic,
+      scriptInspection: fetched.scriptInspection,
       databaseWrites: 0,
     };
   }
@@ -429,6 +519,7 @@ async function runDryRun() {
     queueRecordsChecked: queue.length,
     fetchInfo: fetched.fetchInfo,
     diagnostic: fetched.diagnostic,
+    scriptInspection: fetched.scriptInspection,
     databaseWrites: 0,
     evidenceInserted: 0,
     lifecycleUpdates: 0,

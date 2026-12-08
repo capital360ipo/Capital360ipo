@@ -1,4 +1,3 @@
-
 import "server-only";
 
 export type NseBoardType = "SME" | "Mainboard";
@@ -141,11 +140,12 @@ export async function verifyNseIpoBoardType(
     }
 
     const rows = html.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
+
     const matches: Array<{
       companyName: string;
       issueType: string;
       typeOfBoard: string;
-      ipoType: NseBoardType;
+      ipoType: NseBoardType | null;
     }> = [];
 
     for (const row of rows) {
@@ -167,31 +167,40 @@ export async function verifyNseIpoBoardType(
 
       const board = typeOfBoard.trim().toUpperCase();
 
+      let ipoType: NseBoardType | null = null;
+
       if (board === "MAIN BOARD" || board === "MAINBOARD") {
-        matches.push({
-          companyName,
-          issueType,
-          typeOfBoard,
-          ipoType: "Mainboard",
-        });
+        ipoType = "Mainboard";
       } else if (board === "SME BOARD") {
-        matches.push({
-          companyName,
-          issueType,
-          typeOfBoard,
-          ipoType: "SME",
-        });
+        ipoType = "SME";
       }
+
+      matches.push({
+        companyName,
+        issueType,
+        typeOfBoard,
+        ipoType,
+      });
     }
 
     if (!matches.length) {
       return result(
         "not_found",
-        "No exact company match with an unambiguous IPO board was found."
+        "No exact company match with an IPO advertisement was found."
       );
     }
 
-    const distinctTypes = [...new Set(matches.map(x => x.ipoType))];
+    // Any unsupported board value makes the result ambiguous.
+    if (matches.some(item => item.ipoType === null)) {
+      return result(
+        "conflict",
+        "An exact IPO company match was found, but its board type is ambiguous."
+      );
+    }
+
+    const distinctTypes = [
+      ...new Set(matches.map(item => item.ipoType)),
+    ];
 
     if (distinctTypes.length !== 1) {
       return result(
@@ -202,7 +211,7 @@ export async function verifyNseIpoBoardType(
 
     const matched = matches[0];
 
-    if (!matched) {
+    if (!matched || !matched.ipoType) {
       return result("not_found", "No usable NSE record was found.");
     }
 

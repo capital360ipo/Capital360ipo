@@ -1,4 +1,3 @@
-
 import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -10,6 +9,10 @@ import {
   verifySebiFiling,
   type PdfResult,
 } from "@/lib/sebi-ipo-automation";
+import {
+  verifyNseIpoBoardType,
+  type NseBoardVerification,
+} from "@/lib/nse-ipo-board-verification";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -119,6 +122,24 @@ function shouldTryKnownPdfFallback(status: string): boolean {
     status === "pdf_not_found" ||
     status === "pdf_fetch_failed"
   );
+}
+
+function getNseEvidence(
+  result: NseBoardVerification,
+  ipoTypeApplied: boolean
+): Record<string, unknown> {
+  return {
+    source_name: "NSE",
+    source_url: result.sourceUrl,
+    status: result.status,
+    ipo_type: result.ipoType,
+    company_name: result.companyName,
+    issue_type: result.issueType,
+    type_of_board: result.typeOfBoard,
+    verified_at: result.verifiedAt,
+    message: result.message,
+    ipo_type_applied: ipoTypeApplied,
+  };
 }
 
 /**
@@ -445,6 +466,10 @@ async function runVerification(reverifyIds?: string[]) {
     let skipped = 0;
     let knownPdfFallbackUsed = 0;
 
+    let nseBoardFallbackUsed = 0;
+    let nseBoardVerified = 0;
+    let nseBoardTypeApplied = 0;
+
     const results: Array<{
       company: string;
       status: string;
@@ -456,6 +481,10 @@ async function runVerification(reverifyIds?: string[]) {
       underlyingDocumentType: string | null;
       ipoType: string | null;
       knownPdfFallbackUsed: boolean;
+      nseBoardFallbackUsed: boolean;
+      nseBoardStatus: string | null;
+      nseBoardIpoType: string | null;
+      nseBoardTypeApplied: boolean;
     }> = [];
 
     for (const item of queue) {
@@ -514,6 +543,10 @@ async function runVerification(reverifyIds?: string[]) {
           underlyingDocumentType: null,
           ipoType: null,
           knownPdfFallbackUsed: false,
+          nseBoardFallbackUsed: false,
+          nseBoardStatus: null,
+          nseBoardIpoType: null,
+          nseBoardTypeApplied: false,
         });
         continue;
       }
@@ -531,6 +564,10 @@ async function runVerification(reverifyIds?: string[]) {
           underlyingDocumentType: null,
           ipoType: null,
           knownPdfFallbackUsed: false,
+          nseBoardFallbackUsed: false,
+          nseBoardStatus: null,
+          nseBoardIpoType: null,
+          nseBoardTypeApplied: false,
         });
         continue;
       }
@@ -543,9 +580,6 @@ async function runVerification(reverifyIds?: string[]) {
 
         let fallbackUsed = false;
 
-        // Only use the known-PDF fallback for recoverable listing-page
-        // candidate discovery/fetch failures. Never replace a successful
-        // normal verification with an older evidence URL.
         if (shouldTryKnownPdfFallback(result.status)) {
           const knownResult = await verifyPreviouslyRecordedPdf(item);
 
@@ -573,6 +607,48 @@ async function runVerification(reverifyIds?: string[]) {
         const fullyVerified = isFullyVerified(result);
         const retryable = isRetryableResult(result.status);
 
+        /*
+         * NSE fallback:
+         * It is deliberately separate from SEBI PDF classification.
+         * NSE is consulted only after all SEBI PDF checks pass,
+         * and only when both SEBI and the queue have no IPO type.
+         */
+        let nseBoardResult: NseBoardVerification | null = null;
+        let nseFallbackUsed = false;
+        let nseTypeApplied = false;
+
+        if (
+          fullyVerified &&
+          result.ipoType === null &&
+          item.ipo_type === null
+        ) {
+          nseFallbackUsed = true;
+          nseBoardFallbackUsed++;
+
+          try {
+            nseBoardResult = await verifyNseIpoBoardType(
+              item.company_name
+            );
+          } catch (nseError) {
+            console.error(
+              "NSE board verification exception:",
+              item.company_name,
+              nseError
+            );
+
+            // NSE failure must not invalidate a fully verified SEBI PDF.
+            nseBoardResult = null;
+          }
+
+          if (
+            nseBoardResult?.status === "verified" &&
+            (nseBoardResult.ipoType === "SME" ||
+              nseBoardResult.ipoType === "Mainboard")
+          ) {
+            nseBoardVerified++;
+          }
+        }
+
         let finalStatus: "verified" | "needs_review" | "failed";
 
         if (fullyVerified) {
@@ -599,6 +675,12 @@ async function runVerification(reverifyIds?: string[]) {
           detected_ipo_type: result.ipoType,
           signals: result.signals,
           known_pdf_fallback_used: fallbackUsed,
+          nse_board_fallback_used: nseFallbackUsed,
+          nse_board_verification_status:
+            nseBoardResult?.status ?? null,
+          nse_board_detected_ipo_type:
+            nseBoardResult?.ipoType ?? null,
+          nse_board_type_applied: false,
         };
 
         const finalPayload: Record<string, unknown> = {
@@ -609,6 +691,13 @@ async function runVerification(reverifyIds?: string[]) {
           pdf_verification_last_attempt_at: startedAt,
           pdf_verification_result: resultPayload,
         };
+
+        if (nseBoardResult) {
+          finalPayload.board_type_verification = getNseEvidence(
+            nseBoardResult,
+            false
+          );
+        }
 
         if (finalStatus === "verified") {
           finalPayload.pdf_verification_completed_at = finishedAt;
@@ -653,6 +742,77 @@ async function runVerification(reverifyIds?: string[]) {
           );
         }
 
+        /*
+         * Apply NSE board type separately using a guarded update.
+         * Existing non-null ipo_type is never overwritten.
+         */
+        if (
+          fullyVerified &&
+          nseBoardResult?.status === "verified" &&
+          (nseBoardResult.ipoType === "SME" ||
+            nseBoardResult.ipoType === "Mainboard") &&
+          item.ipo_type === null
+        ) {
+          const { data: typeUpdate, error: typeUpdateError } =
+            await supabaseAdmin
+              .from("ipo_import_queue")
+              .update({
+                ipo_type: nseBoardResult.ipoType,
+              })
+              .eq("id", item.id)
+              .eq("review_status", "pending")
+              .is("ipo_type", null)
+              .select("id")
+              .maybeSingle();
+
+          if (typeUpdateError) {
+            console.error(
+              "Unable to apply verified NSE board type:",
+              item.company_name,
+              typeUpdateError.message
+            );
+          } else if (typeUpdate) {
+            nseTypeApplied = true;
+            nseBoardTypeApplied++;
+          }
+
+          /*
+           * Record whether the guarded update actually changed the row.
+           * This is metadata only; it does not alter SEBI evidence.
+           */
+          if (nseBoardResult) {
+            finalPayload.board_type_verification = getNseEvidence(
+              nseBoardResult,
+              nseTypeApplied
+            );
+
+            const updatedResultPayload = {
+              ...resultPayload,
+              nse_board_type_applied: nseTypeApplied,
+            };
+
+            finalPayload.pdf_verification_result =
+              updatedResultPayload;
+
+            const { error: metadataUpdateError } =
+              await supabaseAdmin
+                .from("ipo_import_queue")
+                .update({
+                  raw_payload: finalPayload,
+                })
+                .eq("id", item.id)
+                .eq("review_status", "pending");
+
+            if (metadataUpdateError) {
+              console.error(
+                "Unable to save NSE application metadata:",
+                item.company_name,
+                metadataUpdateError.message
+              );
+            }
+          }
+        }
+
         processed++;
 
         if (finalStatus === "verified") verified++;
@@ -669,6 +829,10 @@ async function runVerification(reverifyIds?: string[]) {
           underlyingDocumentType: result.underlyingDocumentType,
           ipoType: result.ipoType,
           knownPdfFallbackUsed: fallbackUsed,
+          nseBoardFallbackUsed: nseFallbackUsed,
+          nseBoardStatus: nseBoardResult?.status ?? null,
+          nseBoardIpoType: nseBoardResult?.ipoType ?? null,
+          nseBoardTypeApplied: nseTypeApplied,
         });
       } catch (error) {
         failed++;
@@ -737,6 +901,10 @@ async function runVerification(reverifyIds?: string[]) {
           underlyingDocumentType: null,
           ipoType: null,
           knownPdfFallbackUsed: false,
+          nseBoardFallbackUsed: false,
+          nseBoardStatus: null,
+          nseBoardIpoType: null,
+          nseBoardTypeApplied: false,
         });
       }
     }
@@ -747,6 +915,9 @@ async function runVerification(reverifyIds?: string[]) {
       `PDF found ${pdfFound}; issuer matched ${issuerMatched}; ` +
       `evidence updated ${classificationsUpdated}; ` +
       `known PDF fallback used ${knownPdfFallbackUsed}; ` +
+      `NSE board checks ${nseBoardFallbackUsed}; ` +
+      `NSE board verified ${nseBoardVerified}; ` +
+      `NSE ipo_type applied ${nseBoardTypeApplied}; ` +
       `failed ${failed}; skipped ${skipped}.`;
 
     await logResult(failed ? "failed" : "success", message);
@@ -764,6 +935,9 @@ async function runVerification(reverifyIds?: string[]) {
       issuerMatched,
       classificationsUpdated,
       knownPdfFallbackUsed,
+      nseBoardFallbackUsed,
+      nseBoardVerified,
+      nseBoardTypeApplied,
       failed,
       skipped,
       verificationMode: mode,

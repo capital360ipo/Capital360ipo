@@ -28,7 +28,7 @@ export const maxDuration = 30; // seconds (Vercel function limit for this route)
 /** Exact value stored in ipo_import_queue.source_name for SEBI rows. Confirm with:
  *  select distinct source_name from ipo_import_queue;  */
 const SEBI_SOURCE_NAME = "SEBI";
-const PENDING_VERIFICATION = "pending";
+const PENDING_VERIFICATION = "unverified";
 const ALLOWED_ROLES = new Set(["owner", "admin"]);
 
 const PAGE_SIZE = 1000;       // Supabase/PostgREST default max rows per request

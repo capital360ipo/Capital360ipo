@@ -3,11 +3,18 @@ import "server-only";
 import { createHash } from "crypto";
 import pdfParse from "pdf-parse";
 import { supabaseAdmin } from "@/lib/supabase-admin";
+import {
+  SEBI_HOSTS,
+  extractPdfCandidates,
+  isAllowedSebiPdfUrl,
+  pdfNotFoundSignals,
+  type PdfLinkDiagnostics,
+} from "@/lib/sebi-pdf-links";
 
 const SEBI_URL =
   "https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=3&smid=10";
 
-const HOSTS = new Set(["www.sebi.gov.in", "sebi.gov.in"]);
+const HOSTS = SEBI_HOSTS;
 const VERSION = "capital360ipo_pdf_verifier_v8";
 const MAX_PAGE = 3 * 1024 * 1024;
 const MAX_PDF = 15 * 1024 * 1024;
@@ -56,6 +63,8 @@ export type PdfResult = {
   validationStatus: "unverified" | "valid" | "invalid" | "conflict";
   signals: string[];
   issuerMatch: boolean;
+  /** Present only on pdf_not_found from the detail-page parser. Counts only. */
+  pdfLinkDiagnostics?: PdfLinkDiagnostics | null;
 };
 
 type Candidate = { url: string; label: string };
@@ -190,21 +199,9 @@ function validDetail(url: URL) {
 }
 
 function validPdf(url: URL) {
-  const p = url.pathname.toLowerCase();
-
-  return (
-    url.protocol === "https:" &&
-    HOSTS.has(url.hostname) &&
-    !url.username &&
-    !url.password &&
-    !url.port &&
-    p.endsWith(".pdf") &&
-    (
-      p.startsWith("/sebi_data/attachdocs/") ||
-      p.startsWith("/sebi_data/commondocs/") ||
-      p.startsWith("/filings/public-issues/")
-    )
-  );
+  // Same rules as before; implemented in lib/sebi-pdf-links.ts so the
+  // parser and the fetch path share one definition.
+  return isAllowedSebiPdfUrl(url);
 }
 
 export function parseSebiFilings(html: string): Filing[] {
@@ -474,46 +471,6 @@ function issuerMatches(company: string, text: string) {
   );
 }
 
-function extractCandidates(
-  html: string,
-  detailUrl: URL
-): Candidate[] {
-  const links = [
-    ...html.matchAll(
-      /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
-    ),
-  ];
-
-  const found = new Map<string, Candidate>();
-
-  for (const link of links) {
-    try {
-      const url = new URL(
-        link[1].replace(/&amp;/gi, "&"),
-        detailUrl.href
-      );
-
-      if (!validPdf(url)) continue;
-
-      const pos = link.index ?? 0;
-
-      const context = html.slice(
-        Math.max(0, pos - 250),
-        Math.min(html.length, pos + link[0].length + 400)
-      );
-
-      found.set(url.href, {
-        url: url.href,
-        label: clean(`${link[2]} ${context}`),
-      });
-    } catch {
-      // Ignore malformed links.
-    }
-  }
-
-  return [...found.values()];
-}
-
 function classifyDocument(text: string): {
   type: DocumentType | null;
   underlying: UnderlyingDocumentType | null;
@@ -772,10 +729,18 @@ export async function verifySebiFiling(
       return emptyResult("invalid_detail_page");
     }
 
-    const candidates = extractCandidates(html, detailUrl);
+    const { candidates, diagnostics } = extractPdfCandidates(
+      html,
+      detailUrl,
+      clean
+    );
 
     if (!candidates.length) {
-      return emptyResult("pdf_not_found");
+      return {
+        ...emptyResult("pdf_not_found"),
+        signals: pdfNotFoundSignals(diagnostics),
+        pdfLinkDiagnostics: diagnostics,
+      };
     }
 
     if (candidates.length > MAX_CANDIDATES) {
@@ -790,6 +755,12 @@ export async function verifySebiFiling(
     let incomplete = false;
     let total = 0;
 
+    // The same PDF can be linked through more than one URL. Only byte-for-
+    // byte identical files (same SHA-256) are treated as one document;
+    // different PDFs are never merged.
+    const seenPdfHashes = new Set<string>();
+    let duplicatePdfUrls = 0;
+
     for (const candidate of candidates) {
       const buffer = await fetchPdf(candidate);
 
@@ -798,6 +769,14 @@ export async function verifySebiFiling(
         continue;
       }
 
+      const pdfDigest = hash(buffer);
+
+      if (seenPdfHashes.has(pdfDigest)) {
+        duplicatePdfUrls++;
+        continue;
+      }
+
+      seenPdfHashes.add(pdfDigest);
       total += buffer.length;
 
       if (total > MAX_SCAN) {
@@ -878,6 +857,7 @@ export async function verifySebiFiling(
       signals: [
         "EXACT_ISSUER_PHRASE_FOUND_ON_FIRST_PAGE",
         "ONLY_ONE_PDF_MATCHED_ISSUER",
+        ...(duplicatePdfUrls > 0 ? ["DUPLICATE_PDF_URLS_MERGED_BY_SHA256"] : []),
         ...doc.signals,
         ...ipo.signals,
       ],

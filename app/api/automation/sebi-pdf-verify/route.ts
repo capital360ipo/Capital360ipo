@@ -13,6 +13,8 @@ import {
   verifyNseIpoBoardType,
   type NseBoardVerification,
 } from "@/lib/nse-ipo-board-verification";
+import type { PdfLinkDiagnostics } from "@/lib/sebi-pdf-links";
+import { resolveWithKnownPdfFallback } from "@/lib/sebi-pdf-fallback";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -114,14 +116,6 @@ function isRetryableResult(status: string): boolean {
   }
 
   return false;
-}
-
-function shouldTryKnownPdfFallback(status: string): boolean {
-  return (
-    status === "pdf_candidate_scan_incomplete" ||
-    status === "pdf_not_found" ||
-    status === "pdf_fetch_failed"
-  );
 }
 
 function getNseEvidence(
@@ -481,6 +475,7 @@ async function runVerification(reverifyIds?: string[]) {
       underlyingDocumentType: string | null;
       ipoType: string | null;
       knownPdfFallbackUsed: boolean;
+      pdfLinkDiagnostics: PdfLinkDiagnostics | null;
       nseBoardFallbackUsed: boolean;
       nseBoardStatus: string | null;
       nseBoardIpoType: string | null;
@@ -543,6 +538,7 @@ async function runVerification(reverifyIds?: string[]) {
           underlyingDocumentType: null,
           ipoType: null,
           knownPdfFallbackUsed: false,
+          pdfLinkDiagnostics: null,
           nseBoardFallbackUsed: false,
           nseBoardStatus: null,
           nseBoardIpoType: null,
@@ -564,6 +560,7 @@ async function runVerification(reverifyIds?: string[]) {
           underlyingDocumentType: null,
           ipoType: null,
           knownPdfFallbackUsed: false,
+          pdfLinkDiagnostics: null,
           nseBoardFallbackUsed: false,
           nseBoardStatus: null,
           nseBoardIpoType: null,
@@ -573,26 +570,23 @@ async function runVerification(reverifyIds?: string[]) {
       }
 
       try {
-        let result = await verifySebiFiling(
+        const parserResult = await verifySebiFiling(
           item.source_url,
           item.company_name
         );
 
-        let fallbackUsed = false;
+        // Same fallback rules as before; the detail-page parser
+        // diagnostics are kept even if the known-PDF fallback replaces the
+        // result. Counts only, no URLs.
+        const {
+          result,
+          fallbackUsed,
+          parserLinkDiagnostics,
+        } = await resolveWithKnownPdfFallback(parserResult, () =>
+          verifyPreviouslyRecordedPdf(item)
+        );
 
-        if (shouldTryKnownPdfFallback(result.status)) {
-          const knownResult = await verifyPreviouslyRecordedPdf(item);
-
-          if (
-            knownResult &&
-            knownResult.pdfUrl &&
-            knownResult.issuerMatch
-          ) {
-            result = knownResult;
-            fallbackUsed = true;
-            knownPdfFallbackUsed++;
-          }
-        }
+        if (fallbackUsed) knownPdfFallbackUsed++;
 
         if (result.pdfUrl) pdfFound++;
         if (result.issuerMatch) issuerMatched++;
@@ -675,6 +669,7 @@ async function runVerification(reverifyIds?: string[]) {
           detected_ipo_type: result.ipoType,
           signals: result.signals,
           known_pdf_fallback_used: fallbackUsed,
+          pdf_link_diagnostics: parserLinkDiagnostics,
           nse_board_fallback_used: nseFallbackUsed,
           nse_board_verification_status:
             nseBoardResult?.status ?? null,
@@ -829,6 +824,7 @@ async function runVerification(reverifyIds?: string[]) {
           underlyingDocumentType: result.underlyingDocumentType,
           ipoType: result.ipoType,
           knownPdfFallbackUsed: fallbackUsed,
+          pdfLinkDiagnostics: parserLinkDiagnostics,
           nseBoardFallbackUsed: nseFallbackUsed,
           nseBoardStatus: nseBoardResult?.status ?? null,
           nseBoardIpoType: nseBoardResult?.ipoType ?? null,
@@ -901,6 +897,7 @@ async function runVerification(reverifyIds?: string[]) {
           underlyingDocumentType: null,
           ipoType: null,
           knownPdfFallbackUsed: false,
+          pdfLinkDiagnostics: null,
           nseBoardFallbackUsed: false,
           nseBoardStatus: null,
           nseBoardIpoType: null,
